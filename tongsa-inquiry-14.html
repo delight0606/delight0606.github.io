@@ -1104,7 +1104,7 @@ function closeCelebration(){
 // 돌아갑니다. 화면 맨 아래(처음 화면)에 작게 표시되니, "분명히 새 파일을
 // 올렸는데 왜 안 고쳐졌지?" 싶을 때 이 문구를 알려주시면 실제로 새 코드가
 // 적용된 상태인지 바로 확인할 수 있습니다.
-var APP_BUILD_VERSION = '2026-11-13-stagestatus-passcode-fix';
+var APP_BUILD_VERSION = '2026-12-01-stale-reopen-tombstone-fix';
 
 /* ============================== IndexedDB ============================== */
 var DB_NAME = 'inquiry_tracker_db_v1';
@@ -1610,8 +1610,41 @@ function mergeTimelines(localTimeline, remoteTimeline){
 function pushStudentRecordSafely(id, attemptsLeft){
   attemptsLeft = (attemptsLeft===undefined) ? 5 : attemptsLeft;
   if(!STATE.students[id]) return Promise.resolve(true);
+  // ★ 완전 삭제된 학생이 되살아나는 사고 방지 (1단계: 로컬이 이미 알고
+  // 있는 경우) ★ — 이 학번이 이미 이 기기의 로컬 meta에도
+  // deletedStudentIds(tombstone)로 올라가 있다면, 더 알아볼 것도 없이
+  // 바로 걸러냅니다(아래 2단계 확인에 드는 네트워크 왕복을 아낄 수 있음).
+  if(STATE.meta && STATE.meta.deletedStudentIds && STATE.meta.deletedStudentIds.indexOf(id) !== -1){
+    delete STATE.students[id];
+    delete CLOUD_DIRTY_IDS[id];
+    try{ dbSet('state', STATE); }catch(e){}
+    return Promise.resolve(true);
+  }
   var path = 'students/' + encodeURIComponent(id);
   return cloudFetchWithETag(path, 6000).then(function(remote){
+    var remoteVal = remote && remote.value;
+    // ★ 완전 삭제된 학생이 되살아나는 사고 방지 (2단계: 로컬은 아직 모르는
+    // 경우) ★ — 서버(remote)에 이 학번의 기록이 전혀 없다는 건 두 경우 중
+    // 하나입니다: (1) 이 학생이 정말 처음 동기화되는 경우(정상, 그대로
+    // 올려야 함), 또는 (2) 이미 교사가 "완전 삭제"했는데 이 기기가 그보다
+    // 오래된 로컬 사본을 되살리려는 경우(사고 — 실제로 보고된 증상: "완전
+    // 삭제까지 눌렀던 학생들이 전부 다시 명단에 복원되어 있다"). 바로 위의
+    // 1단계는 "이 기기의 로컬 meta가 이미 그 삭제를 알고 있을 때"만
+    // 걸러내는데, 오랫동안 안 열어 둔 기기는 로컬 meta 자체가 그 삭제를
+    // 아직 모르는 경우가 실제 사고 패턴이었으므로 그걸로는 부족합니다.
+    // 그래서 remote가 비어 있을 때만(=흔치 않은 경우라 비용이 작음) 서버의
+    // meta.deletedStudentIds를 한 번 더 직접 확인한 뒤에 진행합니다.
+    var tombstoneCheck = remoteVal ? Promise.resolve(false) :
+      cloudFetchJSON(CLOUD_BASE + '/meta/deletedStudentIds.json', {method:'GET'}, 5000)
+        .then(function(ids){ return !!(ids && ids.indexOf(id) !== -1); })
+        .catch(function(){ return false; }); // 확인 자체가 실패하면(네트워크 등) 안전하게 "일단 보내지 않음"보다는 기존 동작 유지 — 아래 재시도 체계가 있으므로
+    return tombstoneCheck.then(function(isTombstoned){
+    if(isTombstoned){
+      delete STATE.students[id];
+      delete CLOUD_DIRTY_IDS[id];
+      try{ dbSet('state', STATE); }catch(e){}
+      return true;
+    }
     var local = STATE.students[id];
     // ★ 데이터 유실 방지 안전장치 ★ — 이 기기가 보내려는 local이 "방금
     // newStudent()로 막 만들어진 것처럼 텅 비어있는"(제출/피드백 기록 없음,
@@ -1625,7 +1658,6 @@ function pushStudentRecordSafely(id, attemptsLeft){
     // 여기서 보내기 전에 한 번 더 확인합니다. 의심되면 보내지 않고 대신
     // 서버의(더 믿을 수 있는) 내용으로 이 기기의 local을 되돌립니다 — 조용히
     // 지우는 사고를, 조용히 복구하는 쪽으로 뒤집습니다.
-    var remoteVal = remote && remote.value;
     var remoteTimelineLen = (remoteVal && remoteVal.timeline && remoteVal.timeline.length) || 0;
     var localTimelineLen = (local.timeline && local.timeline.length) || 0;
     var remoteHasRealContent = !!remoteVal && (remoteTimelineLen > 0 || !!remoteVal.passwordHash);
@@ -1714,6 +1746,7 @@ function pushStudentRecordSafely(id, attemptsLeft){
       }
       return false;
     });
+    }); // tombstoneCheck.then
   }).catch(function(){ return false; });
 }
 // timeline 배열을 "이 항목들이 실제로 어떤 상태인지"만 비교할 수 있는
@@ -2379,7 +2412,15 @@ function persistPendingPush(){
     dbSet('pendingPush', {
       meta: CLOUD_META_DIRTY,
       deadlines: CLOUD_DEADLINES_DIRTY,
-      ids: Object.keys(CLOUD_DIRTY_IDS)
+      ids: Object.keys(CLOUD_DIRTY_IDS),
+      // 이 기기가 "아직 못 보낸 저장"이라고 기억해 둔 바로 그 시점에,
+      // meta/deadlines가 로컬에서 실제로 몇 시였는지도 함께 적어 둡니다.
+      // 다음에(며칠~몇 주 뒤일 수도 있음) 다시 열렸을 때, 그새 클라우드의
+      // meta/deadlines가 (다른 기기에 의해) 이 시각보다 더 최신으로
+      // 바뀌어 있다면 — 이 기기의 오래된 로컬 값을 무작정 재전송해 그 더
+      // 최신 변경을 덮어쓰지 않기 위한 비교 기준입니다(init() 참고).
+      metaUpdatedAt: (STATE.meta && STATE.meta.updatedAt) || null,
+      deadlinesUpdatedAt: (STATE.deadlines && STATE.deadlines.updatedAt) || null
     });
   }catch(e){}
 }
@@ -4631,6 +4672,11 @@ function handleForm(kind, form){
       var v = form.querySelector('[data-deadline-stage="'+st+'"]').value;
       STATE.deadlines[st] = fromDatetimeLocalValue(v);
     });
+    // meta.updatedAt(touchMeta)과 같은 목적으로, deadlines도 "실제로 언제
+    // 바뀌었는지"를 따로 기록해 둡니다 — 오래 열지 않았던 기기를 다시 열 때
+    // "아직 못 보낸 저장"을 무작정 재시도하지 않고, 그 사이 다른 기기가 더
+    // 최신 기한을 이미 올려뒀는지 비교하기 위해서입니다(init() 참고).
+    STATE.deadlines.updatedAt = nowISO();
     DRAFTS.deadlineInputs = {};
     // deadlines만 보냅니다(meta는 건드리지 않음) — 이 기기에 캐시된 학교/반/
     // 교사 명단이 오래됐더라도, 기한만 저장할 때는 그게 같이 실려 나가
@@ -5517,9 +5563,31 @@ function init(){
     // (동기적으로) 다시 켜져서, 바로 아래 applyCloudSnapshot이 그 값들을
     // "아직 전송 중"으로 인식해 클라우드의 (상대적으로 오래된) 값으로 되돌려
     // 쓰지 않도록 보호하고, 동시에 실제 재전송도 다시 예약됩니다.
+    //
+    // ★ 그런데 이 "재전송"을 무조건 하면 안 됩니다 ★ — 실제로 보고된 사고:
+    // 한동안 열지 않았던 기기를 오랜만에 다시 열었더니, 이미 완전 삭제했던
+    // 학생들이 명단에 되살아나 있고 마감 기한도 예전 값(낮 12시)으로 돌아가
+    // 있었습니다. 원인은 이 재전송이 "내가 마지막으로 저장하다 만 로컬
+    // 값이 항상 더 최신"이라고 그냥 가정했기 때문입니다 — 그 가정은 같은
+    // 세션에서 네트워크가 잠깐 끊긴 경우엔 맞지만, 며칠~몇 주씩 기기를 안
+    // 열어 둔 사이 *다른* 기기가 이미 확인된 더 최신 변경(학생 완전 삭제,
+    // 새 마감 기한 등)을 올려놓은 경우엔 완전히 틀립니다. 그래서 이제는
+    // 방금 받아온 cloud의 meta.updatedAt/deadlines.updatedAt과, 이 기기가
+    // persistPendingPush에 적어 두었던 "그때 내 로컬 값이 몇 시였는지"를
+    // 비교해서, 내 쪽이 실제로 더 최신일 때만 재전송합니다. 비교할 수 없는
+    // (타임스탬프가 아예 없는, 이 보호 기능 이전에 저장된) 아주 오래된
+    // 기록은 안전하게 재전송하지 않습니다 — 아주 드물게 막 저장하다 끊긴
+    // 진짜 최신 수정 하나를 놓치는 것이, 이미 지워진 학생을 되살리거나
+    // 마감 기한을 되돌리는 것보다 훨씬 낫습니다. (학번별 재전송은 그대로
+    // 둡니다 — pushStudentRecordSafely 자체가 이미 받아오기→합치기→쓰기로
+    // 안전하고, 완전 삭제된 학번은 그 함수 안에서 별도로 걸러냅니다.)
     if(pendingPush){
-      if(pendingPush.meta) scheduleCloudPush({type:'meta'});
-      if(pendingPush.deadlines) scheduleCloudPush({type:'deadlines'});
+      var cloudMetaUpdatedAt = cloud && cloud.meta && cloud.meta.updatedAt;
+      var cloudDeadlinesUpdatedAt = cloud && cloud.deadlines && cloud.deadlines.updatedAt;
+      var localMetaIsNewer = !!pendingPush.metaUpdatedAt && (!cloudMetaUpdatedAt || new Date(pendingPush.metaUpdatedAt).getTime() > new Date(cloudMetaUpdatedAt).getTime());
+      var localDeadlinesIsNewer = !!pendingPush.deadlinesUpdatedAt && (!cloudDeadlinesUpdatedAt || new Date(pendingPush.deadlinesUpdatedAt).getTime() > new Date(cloudDeadlinesUpdatedAt).getTime());
+      if(pendingPush.meta && localMetaIsNewer) scheduleCloudPush({type:'meta'});
+      if(pendingPush.deadlines && localDeadlinesIsNewer) scheduleCloudPush({type:'deadlines'});
       if(pendingPush.ids && pendingPush.ids.length) scheduleCloudPush({type:'students', ids: pendingPush.ids});
     }
     var cloudApplied = false;
