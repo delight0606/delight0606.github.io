@@ -1104,7 +1104,7 @@ function closeCelebration(){
 // 돌아갑니다. 화면 맨 아래(처음 화면)에 작게 표시되니, "분명히 새 파일을
 // 올렸는데 왜 안 고쳐졌지?" 싶을 때 이 문구를 알려주시면 실제로 새 코드가
 // 적용된 상태인지 바로 확인할 수 있습니다.
-var APP_BUILD_VERSION = '2026-12-01-stale-reopen-tombstone-fix';
+var APP_BUILD_VERSION = '2026-12-02-pending-sync-banner';
 
 /* ============================== IndexedDB ============================== */
 var DB_NAME = 'inquiry_tracker_db_v1';
@@ -1929,6 +1929,7 @@ function scheduleCloudPush(hint){
   clearTimeout(CLOUD_PUSH_TIMER);
   CLOUD_PUSH_TIMER = setTimeout(flushCloudPush, 400);
   persistPendingPush();
+  updatePendingSyncBannerDom();
 }
 
 function flushCloudPush(){
@@ -1948,6 +1949,7 @@ function flushCloudPush(){
         // what we're still trying to push (see applyCloudSnapshot).
         scheduleCloudPush({type:'full'});
       }
+      updatePendingSyncBannerDom();
     });
     return;
   }
@@ -2007,6 +2009,7 @@ function flushCloudPush(){
       if(pending.announcements) scheduleCloudPush({type:'announcements'});
     }
     persistPendingPush();
+    updatePendingSyncBannerDom();
   });
 }
 
@@ -2277,6 +2280,38 @@ function cloudStatusHtml(){
   else if(CLOUD_SYNC.lastOkAt){ label = '☁ 동기화됨 · '+fmtDateTime(CLOUD_SYNC.lastOkAt); cls='faint'; }
   else { label = '☁ 동기화 중…'; cls='faint'; }
   return '<span class="'+cls+'" style="font-size:11px;white-space:nowrap;" title="여러 컴퓨터에서 이 주소로 접속해도 같은 데이터가 보이도록 클라우드에 저장하는 상태예요.">'+escapeHtml(label)+'</span>';
+}
+
+/**
+ * 아직 서버(클라우드)로 전송이 확인되지 않은 내용이 있는지. 학생 제출은
+ * saveStudentStateConfirmed로 이미 그 자리에서 직접 확인하지만, 교사의
+ * 피드백·마감 기한·안내 메시지 저장 등은 여전히 평소처럼 조용히 백그라운드
+ * (400ms 디바운스)로 전송되므로, 그 사이의 상태를 화면에 보여주기 위해
+ * beforeunload 경고와 아래 안내 띠가 공통으로 이 함수를 씁니다.
+ */
+function hasUnconfirmedCloudChanges(){
+  return !!(CLOUD_ENABLED && (
+    Object.keys(CLOUD_DIRTY_IDS||{}).length > 0 ||
+    CLOUD_META_DIRTY || CLOUD_DEADLINES_DIRTY || CLOUD_ANNOUNCEMENTS_DIRTY || CLOUD_FULL_PUSH_DIRTY
+  ));
+}
+/**
+ * 화면 맨 위에 항상(화면이 바뀌어도) 붙어있는 안내 띠입니다. 평소에는
+ * display:none으로 숨겨져 있다가, 아직 서버 전송이 끝나지 않은 동안만
+ * 보입니다 — updatePendingSyncBannerDom()이 전체를 다시 그리지 않고 이
+ * 요소 하나만 직접 보이기/숨기기 처리해서, 다른 곳에 입력 중인 내용이나
+ * 커서 위치를 건드리지 않습니다.
+ */
+function pendingSyncBannerHtml(){
+  var show = hasUnconfirmedCloudChanges();
+  return '<div id="pending-sync-banner" class="notice warn no-print" style="position:sticky;top:0;z-index:50;text-align:center;border-radius:0;margin:0 0 12px;'+(show?'':'display:none;')+'">' +
+    '⚠ 아직 서버 전송이 끝나지 않았습니다. 지금 이 화면을 벗어나면 방금 작성한 내용이 저장되지 않을 수 있어요. 안전하게 전송될 때까지 잠시만 기다려 주세요.' +
+  '</div>';
+}
+function updatePendingSyncBannerDom(){
+  var el = document.getElementById('pending-sync-banner');
+  if(!el) return;
+  el.style.display = hasUnconfirmedCloudChanges() ? '' : 'none';
 }
 
 function defaultState(){
@@ -2553,6 +2588,33 @@ function saveState(immediate, cloudHint){
     SAVE_TIMER = setTimeout(function(){ dbSet('state', STATE).then(resolve); }, 150);
   });
 }
+/**
+ * saveState(true, ...)와 거의 같지만, 로컬 저장(dbSet)만 끝나면 바로
+ * resolve하는 대신 실제로 서버(클라우드)에 이 학생의 기록이 도착했는지까지
+ * 확인한 뒤에 resolve합니다(pushStudentRecordSafely의 성공/실패 결과를
+ * 그대로 돌려줌).
+ *
+ * ★ 왜 필요한가 ★ — 예전에는 학생이 제출 버튼을 누르면 이 기기에 로컬
+ * 저장이 끝나는 즉시 "제출되었습니다"를 보여줬는데, 실제 서버 전송(400ms
+ * 뒤 debounce로 조용히 일어남)은 전혀 기다리지 않았습니다. 하필 그 순간
+ * 네트워크가 끊겨 있었다면(특히 휴대폰 데이터에서 흔함), 학생은 성공했다고
+ * 믿고 그 화면을 벗어나 버리고, 그 기기를 다시 열기 전까지는 서버로
+ * 영영 전송될 기회가 없었습니다 — 교사 쪽에서 보면 "분명히 제출했다는
+ * 학생인데 서버에는 흔적도 없다"는, 실제로 보고된 사고와 정확히 일치하는
+ * 증상입니다. 이제는 호출한 쪽이 실제 도착 여부(true/false)를 받아서,
+ * 성공했을 때만 "제출되었습니다"류의 메시지를 보여주고, 실패했을 때는
+ * 분명한 경고를 보여줄 수 있습니다. 실패해도 CLOUD_DIRTY_IDS는 그대로
+ * 남아있으므로(scheduleCloudPush가 이미 켜 둠), 다음 기회(같은 기기를
+ * 다시 열 때, 또는 연결이 돌아와 평소 폴링/재시도가 돌 때)에 자동으로
+ * 다시 시도됩니다 — 이 함수가 "한 번 실패하면 끝"을 의미하지 않습니다.
+ */
+function saveStudentStateConfirmed(studentId){
+  touchMeta();
+  scheduleCloudPush({type:'student', id: studentId});
+  return dbSet('state', STATE).then(function(){
+    return pushStudentRecordSafely(studentId);
+  });
+}
 
 /* ============================== 뷰 상태 ============================== */
 var VIEW = { screen:'home', role:null, studentId:null, teacherAuthed:false, teacherName:null };
@@ -2613,7 +2675,7 @@ function markAutosaved(stage){
 /* ============================== 렌더 루트 ============================== */
 function render(){
   var app = document.getElementById('app');
-  app.innerHTML = renderScreen();
+  app.innerHTML = pendingSyncBannerHtml() + renderScreen();
   bindGlobalHandlers(app);
   // 학생 명단 화면을 다시 그릴 때마다(예: 7초마다 도는 배경 폴링이 새
   // 데이터를 반영하며 render()를 호출하는 경우) 표는 매번 전체 행이 보이는
@@ -4829,9 +4891,16 @@ function doSubmitStage(stage){
       target.updatedAt = nowISO();
       if(feedbackSince) target.edited = true;
       resetStageDraft(stage);
-      saveState(true).then(function(){
+      saveStudentStateConfirmed(VIEW.studentId).then(function(ok){
         render();
-        toast('수정한 내용이 저장되었습니다.');
+        if(ok){
+          toast('수정한 내용이 저장되었습니다.');
+        } else {
+          window.alert(
+            '⚠ 수정한 내용이 이 기기에는 저장되었지만, 아직 서버로 전송되지 못했습니다.\n\n' +
+            '인터넷 연결을 확인한 뒤 이 화면을 나가지 말고 잠시 기다려 주세요. 자동으로 다시 시도합니다.'
+          );
+        }
       });
       return;
     }
@@ -4861,10 +4930,19 @@ function doSubmitStage(stage){
   if(stage==='final'){
     queueCelebration('final', '🏆 최종 제출 완료!', '최종 결과물을 제출했어요. 정말 수고했어요! 발표 준비도 잘 될 거예요.');
   }
-  saveState(true).then(function(){
+  var isFinalSubmit = (stage==='final');
+  saveStudentStateConfirmed(VIEW.studentId).then(function(ok){
     render();
-    toast('제출되었습니다.');
-    if(stage==='final') showNextCelebration();
+    if(ok){
+      toast('제출되었습니다.');
+      if(isFinalSubmit) showNextCelebration();
+    } else {
+      window.alert(
+        '⚠ 제출한 내용이 이 기기에는 저장되었지만, 아직 서버로 전송되지 못했습니다.\n\n' +
+        '인터넷 연결을 확인한 뒤 이 화면을 나가지 말고 잠시 기다려 주세요. 자동으로 다시 시도합니다. ' +
+        '지금 이 화면을 벗어나면, 이 기기를 다시 열기 전까지는 선생님 화면에 반영되지 않을 수 있어요.'
+      );
+    }
   });
 }
 
@@ -5615,6 +5693,24 @@ function init(){
     toast('이 브라우저는 저장 기능을 지원하지 않아 새로고침 시 기록이 사라질 수 있습니다.');
   });
 }
+// ★ 서버에 아직 도착하지 못한 내용을 두고 떠나려 할 때 경고 ★ — 학생
+// 제출(doSubmitStage)은 이제 saveStudentStateConfirmed로 실제 서버 도착을
+// 확인하지만, 교사의 피드백·마감 기한 저장 등 다른 동작들은 여전히 평소의
+// 디바운스(400ms) 방식으로 조용히 백그라운드에서 전송됩니다. 그 아주 짧은
+// 틈에 탭을 닫거나 다른 페이지로 이동하면 역시 같은 위험이 있으므로,
+// 아직 전송 확인이 안 된(=CLOUD_DIRTY_IDS/META/DEADLINES/ANNOUNCEMENTS 중
+// 하나라도 켜져 있는) 상태에서 이 페이지를 떠나려 하면 브라우저 자체의
+// "정말 나가시겠습니까?" 경고가 뜨도록 합니다. (데스크톱 브라우저에서는
+// 잘 작동하지만, 일부 모바일 브라우저는 이 이벤트를 신뢰성 있게 지원하지
+// 않을 수 있어 — 그래서 가장 위험한 학생 제출 쪽은 이것에만 기대지 않고
+// 위에서 이미 별도로 확인합니다.)
+window.addEventListener('beforeunload', function(e){
+  if(hasUnconfirmedCloudChanges()){
+    e.preventDefault();
+    e.returnValue = '';
+    return '';
+  }
+});
 init();
 })();
 </script>
