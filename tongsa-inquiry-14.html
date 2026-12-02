@@ -1104,7 +1104,7 @@ function closeCelebration(){
 // 돌아갑니다. 화면 맨 아래(처음 화면)에 작게 표시되니, "분명히 새 파일을
 // 올렸는데 왜 안 고쳐졌지?" 싶을 때 이 문구를 알려주시면 실제로 새 코드가
 // 적용된 상태인지 바로 확인할 수 있습니다.
-var APP_BUILD_VERSION = '2026-12-02-pending-sync-banner';
+var APP_BUILD_VERSION = '2026-12-02-partial-student-restore';
 
 /* ============================== IndexedDB ============================== */
 var DB_NAME = 'inquiry_tracker_db_v1';
@@ -3098,6 +3098,14 @@ function backupRestoreHtml(){
         '<input type="file" accept=".json,application/json" data-action="restore-backup" style="display:none;">' +
       '</label>' +
     '</div>' +
+    '<form data-form="restore-partial" style="margin-top:12px;padding-top:12px;border-top:1px dashed var(--border);">' +
+      '<p class="faint" style="margin:0 0 8px;">학생 한두 명의 기록만 실수로 사라졌을 때, 예전 백업 파일에서 그 학번(들)의 기록만 콕 집어 되돌립니다. 다른 학생들의 최근 기록은 전혀 건드리지 않습니다. 완전삭제(휴지통 보관기간 경과 포함)되었던 학번도 함께 복원됩니다.</p>' +
+      '<div class="row" style="gap:8px;flex-wrap:wrap;align-items:center;">' +
+        '<input type="file" name="backupFile" accept=".json,application/json" required>' +
+        '<input type="text" name="studentIds" placeholder="복원할 학번 (쉼표로 구분, 예: 11104,11013)" style="flex:1;min-width:220px;">' +
+        '<button type="submit" class="small ghost">선택한 학번만 복원</button>' +
+      '</div>' +
+    '</form>' +
   '</div>';
 }
 
@@ -4744,6 +4752,14 @@ function handleForm(kind, form){
     // 교사 명단이 오래됐더라도, 기한만 저장할 때는 그게 같이 실려 나가
     // 다른 선생님이 추가한 정보를 지워버리는 일이 없도록.
     saveState(true, {type:'deadlines'}).then(function(){ render(); toast('기한이 저장되었습니다.'); });
+  } else if(kind==='restore-partial'){
+    var partialFile = fd.get('backupFile');
+    var partialIdsText = (fd.get('studentIds')||'').toString();
+    var partialIds = partialIdsText.split(',').map(function(s){return s.trim();}).filter(Boolean);
+    if(!partialFile || !(partialFile instanceof File) || !partialFile.size){ toast('백업 파일(.json)을 선택하세요.'); return; }
+    if(!partialIds.length){ toast('복원할 학번을 입력하세요. (쉼표로 구분, 예: 11104,11013)'); return; }
+    doRestorePartialBackup(partialFile, partialIds);
+    form.reset();
   } else if(kind==='add-student'){
     var sid = (fd.get('studentId')||'').toString().trim();
     var sname = (fd.get('name')||'').toString().trim();
@@ -5540,6 +5556,91 @@ function doRestoreBackup(file){
       render();
       toast('백업을 불러왔습니다. (학생 '+Object.keys(STATE.students).length+'명)');
     });
+  }).catch(function(){
+    toast('백업 파일을 읽는 중 오류가 발생했어요.');
+  });
+}
+
+/**
+ * doRestoreBackup(전체 교체)과 달리, 지정한 학번(ids) 몇 명만 그 백업 시점의
+ * 기록(제출물·피드백·승인·비밀번호 등)으로 되돌립니다. 그 사이 다른 모든
+ * 학생에게 쌓인 변경 내용은 전혀 건드리지 않습니다.
+ *
+ * 실제로 필요했던 상황: 같은 계정을 여러 선생님이 함께 쓰다 보니, 그중 한
+ * 분이 학생 한두 명을 실수로 "휴지통으로 이동" → "완전 삭제"까지 눌러버려도
+ * 이 앱에는 누가 언제 그렇게 했는지 기록이 남지 않습니다(완전삭제 자체가
+ * 기록을 지우는 동작이라서). 전체 백업 복원은 그 사이 다른 모든 학생에게
+ * 쌓인 변경 내용을 통째로 되돌려버리므로 이럴 때는 쓸 수 없고, 사고가 난
+ * 그 학생(들)만 콕 집어 되살릴 방법이 필요했습니다.
+ *
+ * ★ 순서가 중요합니다 ★ — 완전삭제된 학번은 STATE.meta.deletedStudentIds에
+ * 남아있는 한(이 기기 로컬이든, 서버 쪽이든) pushStudentRecordSafely의
+ * tombstone 보호 로직(바로 그 함수 설명 참고)이 "아직도 삭제돼야 할 학번"
+ * 으로 보고 되살리려는 기록을 그대로 다시 걸러내 버립니다. 그래서 반드시
+ * (1) 이 학번들을 deletedStudentIds에서 뺀 meta를 먼저 서버에 "확인된
+ * 성공"으로 반영하고, (2) 그게 끝난 뒤에야 학생 기록을 올립니다 — 두 전송을
+ * 평소처럼 동시에(디바운스로 묶어) 내보내면, 느린 네트워크에서 학생 기록
+ * 쪽 확인 요청이 meta 반영보다 먼저 서버에 도착해 또 걸러질 수 있습니다.
+ */
+function doRestorePartialBackup(file, ids){
+  file.text().then(function(text){
+    var parsed = null;
+    try{ parsed = JSON.parse(text); }catch(err){ parsed = null; }
+    if(!parsed || typeof parsed!=='object' || !parsed.students){
+      toast('올바른 백업 파일(.json)이 아니에요. 이 앱의 "백업 파일 내려받기"로 만든 파일만 불러올 수 있어요.');
+      return;
+    }
+    migrateState(parsed);
+    var found = [], notFound = [];
+    ids.forEach(function(id){
+      if(parsed.students[id]) found.push(id); else notFound.push(id);
+    });
+    if(!found.length){
+      toast('입력한 학번을 이 백업 파일에서 찾지 못했습니다: '+ids.join(', '));
+      return;
+    }
+    var listText = found.map(function(id){ return id+'('+parsed.students[id].name+')'; }).join(', ');
+    var confirmRestore = window.confirm(
+      '⚠ 선택한 학생만 복원\n\n' +
+      '다음 학생의 기록을 이 백업 파일 시점의 내용으로 되돌립니다(지금 이 학번들의 현재 기록은 사라지고 백업 당시 기록으로 바뀝니다):\n\n' +
+      listText + '\n\n' +
+      (notFound.length ? ('(이 백업 파일에 없던 학번은 건너뜁니다: '+notFound.join(', ')+')\n\n') : '') +
+      '다른 학생들의 최근 기록은 전혀 건드리지 않습니다. 계속할까요?'
+    );
+    if(!confirmRestore) return;
+    found.forEach(function(id){ STATE.students[id] = parsed.students[id]; CLOUD_DIRTY_IDS[id] = true; });
+    var hadTombstone = STATE.meta.deletedStudentIds && found.some(function(id){ return STATE.meta.deletedStudentIds.indexOf(id)!==-1; });
+    if(STATE.meta.deletedStudentIds){
+      STATE.meta.deletedStudentIds = STATE.meta.deletedStudentIds.filter(function(id){ return found.indexOf(id)===-1; });
+    }
+    touchMeta();
+    CLOUD_META_DIRTY = true;
+    updatePendingSyncBannerDom();
+    try{ dbSet('state', STATE); }catch(e){}
+    var metaPushPromise = (CLOUD_ENABLED && hadTombstone) ? cloudPush({meta: STATE.meta}) : Promise.resolve(true);
+    metaPushPromise.then(function(metaOk){
+      if(!metaOk){
+        updatePendingSyncBannerDom();
+        window.alert(
+          '⚠ 삭제 목록에서 이 학번(들)을 빼는 작업이 서버에 반영되지 못했습니다.\n\n' +
+          '네트워크 연결을 확인한 뒤, 같은 학번과 같은 백업 파일로 다시 시도해 주세요. (아직 학생 기록은 전송하지 않았습니다 — 이 기기에만 임시로 저장되어 있습니다.)'
+        );
+        return;
+      }
+      CLOUD_META_DIRTY = false;
+      Promise.all(found.map(function(id){ return pushStudentRecordSafely(id); })).then(function(results){
+        found.forEach(function(id, i){ if(results[i]) delete CLOUD_DIRTY_IDS[id]; });
+        updatePendingSyncBannerDom();
+        render();
+        var allOk = results.every(Boolean);
+        if(allOk){
+          toast(found.length+'명 복원되었습니다: '+listText+(notFound.length?(' (이 백업에 없던 학번: '+notFound.join(', ')+')'):''));
+        } else {
+          window.alert('⚠ 일부 학생 기록이 서버로 전송되지 못했습니다. 네트워크 연결을 확인한 뒤 같은 방법으로 다시 시도해 주세요.');
+        }
+      });
+    });
+    render();
   }).catch(function(){
     toast('백업 파일을 읽는 중 오류가 발생했어요.');
   });
