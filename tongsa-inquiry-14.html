@@ -456,6 +456,12 @@
 </style>
 </head>
 <body>
+<!-- 학생 삭제(휴지통 이동·완전삭제) 알림 메일을 서버 없이 브라우저에서
+     직접 보내기 위한 EmailJS SDK. 이 스크립트가 어떤 이유로든(오프라인,
+     CDN 차단 등) 로드되지 못해도 전역 emailjs가 그냥 undefined로 남을 뿐,
+     앱의 나머지 기능에는 전혀 영향이 없습니다(sendDeleteNotificationEmail
+     참고 — 호출 전에 항상 typeof로 존재 여부를 확인함). -->
+<script src="https://cdn.jsdelivr.net/npm/@emailjs/browser@5/dist/email.min.js"></script>
 <div id="app"></div>
 <div id="toast" class="toast"></div>
 <script>
@@ -1104,7 +1110,7 @@ function closeCelebration(){
 // 돌아갑니다. 화면 맨 아래(처음 화면)에 작게 표시되니, "분명히 새 파일을
 // 올렸는데 왜 안 고쳐졌지?" 싶을 때 이 문구를 알려주시면 실제로 새 코드가
 // 적용된 상태인지 바로 확인할 수 있습니다.
-var APP_BUILD_VERSION = '2026-12-02-partial-student-restore';
+var APP_BUILD_VERSION = '2026-12-03-delete-notify-email';
 
 /* ============================== IndexedDB ============================== */
 var DB_NAME = 'inquiry_tracker_db_v1';
@@ -1224,11 +1230,12 @@ var CLOUD_BASE = CLOUD_DB_URL + '/classes/' + CLOUD_CLASS_CODE;
 var CLOUD_ENABLED = !!(CLOUD_DB_URL && CLOUD_CLASS_CODE);
 var CLOUD_SYNC = { lastOkAt: null, lastError: null, syncing: false };
 var CLOUD_PUSH_TIMER = null;
-var CLOUD_PENDING = { meta: false, deadlines: false, announcements: false, ids: {}, full: false };
+var CLOUD_PENDING = { meta: false, deadlines: false, announcements: false, emailNotify: false, ids: {}, full: false };
 var CLOUD_DIRTY_IDS = {}; // ids currently queued or in-flight for push — never overwritten by an incoming pull
 var CLOUD_META_DIRTY = false; // meta(학교/반/과목/교사명단/비밀번호) 전용으로 현재 전송 대기/전송 중 — CLOUD_DIRTY_IDS와 같은 보호를, meta 하나에만 적용
 var CLOUD_DEADLINES_DIRTY = false; // deadlines 전용으로 현재 전송 대기/전송 중 — meta와 완전히 분리된 보호. (과거에는 meta와 deadlines를 항상 같이 묶어서 보내서, 교사 로그인처럼 deadlines와 무관한 meta 저장이 이 기기에 캐시된 "옛 deadlines" 값까지 같이 실어 보내 다른 기기가 방금 고친 마감 기한을 되돌려버리는 사고가 있었음 — 지금은 meta/deadlines를 서로 독립적으로 추적·전송함)
 var CLOUD_ANNOUNCEMENTS_DIRTY = false; // 교사 안내 메시지(STATE.announcements) 전용 — meta/deadlines와 같은 이유로 독립적으로 추적·전송함
+var CLOUD_EMAILNOTIFY_DIRTY = false; // 삭제 알림 이메일 설정(STATE.emailNotify) 전용 — 역시 같은 이유로 독립적으로 추적·전송함
 var CLOUD_FULL_PUSH_DIRTY = false; // a full-tree PUT (init-time seed, or backup restore) is queued or in-flight — while true, NOTHING from an incoming pull should be merged in, or it could partially overwrite what we're in the middle of pushing
 var CLOUD_POLL_TIMER = null;
 var CLOUD_POLL_MS = 7000;
@@ -1374,10 +1381,14 @@ function cloudPull(lightweight){
       cloudFetchJSON(CLOUD_BASE + '/studentsRev.json', {method:'GET'}, 5000),
       // announcements(교사 안내 메시지)도 가벼운 경로라 평소 폴링에 함께 포함합니다
       // — 학생이 로그인하는 순간 바로 최신 안내를 볼 수 있어야 하기 때문입니다.
-      cloudFetchJSON(CLOUD_BASE + '/announcements.json', {method:'GET'}, 5000)
+      cloudFetchJSON(CLOUD_BASE + '/announcements.json', {method:'GET'}, 5000),
+      // emailNotify(삭제 알림 이메일 설정)도 작은 값이라 함께 받아옵니다 — 한
+      // 선생님이 이 설정을 바꾸면 다른 선생님의 기기도 다음 전체 pull까지
+      // 기다리지 않고 곧바로 최신 설정을 보게 하기 위함입니다.
+      cloudFetchJSON(CLOUD_BASE + '/emailNotify.json', {method:'GET'}, 5000)
     ]).then(function(results){
       CLOUD_SYNC.lastOkAt = nowISO(); CLOUD_SYNC.lastError = null;
-      return {ok:true, data:{meta:results[0], deadlines:results[1], studentsRev:results[2], announcements:results[3]}, lightweight:true};
+      return {ok:true, data:{meta:results[0], deadlines:results[1], studentsRev:results[2], announcements:results[3], emailNotify:results[4]}, lightweight:true};
     }).catch(function(err){
       CLOUD_SYNC.lastError = String((err && err.message) || err);
       return {ok:false, data:null, lightweight:true};
@@ -1907,7 +1918,7 @@ function scheduleCloudPush(hint){
     }
   }
   if(hint.type==='full'){
-    CLOUD_PENDING = {meta:false, deadlines:false, announcements:false, ids:{}, full:true};
+    CLOUD_PENDING = {meta:false, deadlines:false, announcements:false, emailNotify:false, ids:{}, full:true};
     CLOUD_FULL_PUSH_DIRTY = true;
   } else if(!CLOUD_PENDING.full){
     if(hint.type==='meta'){
@@ -1919,6 +1930,9 @@ function scheduleCloudPush(hint){
     } else if(hint.type==='announcements'){
       CLOUD_PENDING.announcements = true;
       CLOUD_ANNOUNCEMENTS_DIRTY = true;
+    } else if(hint.type==='emailNotify'){
+      CLOUD_PENDING.emailNotify = true;
+      CLOUD_EMAILNOTIFY_DIRTY = true;
     } else if(hint.type==='student' && hint.id){
       CLOUD_PENDING.ids[hint.id] = true;
       CLOUD_DIRTY_IDS[hint.id] = true;
@@ -1935,10 +1949,10 @@ function scheduleCloudPush(hint){
 function flushCloudPush(){
   if(!CLOUD_ENABLED || !STATE) return;
   var pending = CLOUD_PENDING;
-  CLOUD_PENDING = {meta:false, deadlines:false, announcements:false, ids:{}, full:false};
+  CLOUD_PENDING = {meta:false, deadlines:false, announcements:false, emailNotify:false, ids:{}, full:false};
   if(pending.full){
     cloudPushFull(stateForCloudFull(STATE)).then(function(ok){
-      if(ok){ CLOUD_DIRTY_IDS = {}; CLOUD_META_DIRTY = false; CLOUD_DEADLINES_DIRTY = false; CLOUD_FULL_PUSH_DIRTY = false; persistPendingPush(); }
+      if(ok){ CLOUD_DIRTY_IDS = {}; CLOUD_META_DIRTY = false; CLOUD_DEADLINES_DIRTY = false; CLOUD_EMAILNOTIFY_DIRTY = false; CLOUD_FULL_PUSH_DIRTY = false; persistPendingPush(); }
       else {
         // The push failed (network/offline/timeout) -- re-queue it instead of
         // silently giving up. Leaving CLOUD_DIRTY_IDS/CLOUD_FULL_PUSH_DIRTY
@@ -1972,6 +1986,7 @@ function flushCloudPush(){
   if(pending.meta){ patch.meta = STATE.meta; anyMeta = true; }
   if(pending.deadlines){ patch.deadlines = STATE.deadlines; anyMeta = true; }
   if(pending.announcements){ patch.announcements = STATE.announcements; anyMeta = true; }
+  if(pending.emailNotify){ patch.emailNotify = STATE.emailNotify; anyMeta = true; }
   // 학생 기록을 하나라도 내보낼 때는 studentsRev도 함께 새 값으로 갱신합니다
   // — 교사 화면들이 평소엔 가벼운 폴링만 하다가, 이 표식이 바뀐 걸 보고서야
   // 전체 트리를 한 번 더 받아오게 하기 위한 신호입니다. 학생 기록 자체는
@@ -1996,6 +2011,7 @@ function flushCloudPush(){
       if(pending.meta) CLOUD_META_DIRTY = false;
       if(pending.deadlines) CLOUD_DEADLINES_DIRTY = false;
       if(pending.announcements) CLOUD_ANNOUNCEMENTS_DIRTY = false;
+      if(pending.emailNotify) CLOUD_EMAILNOTIFY_DIRTY = false;
     } else {
       // IMPORTANT: do NOT clear CLOUD_META_DIRTY/CLOUD_DEADLINES_DIRTY here.
       // The push failed, so the cloud still has the OLD version of these --
@@ -2007,6 +2023,7 @@ function flushCloudPush(){
       if(pending.meta) scheduleCloudPush({type:'meta'});
       if(pending.deadlines) scheduleCloudPush({type:'deadlines'});
       if(pending.announcements) scheduleCloudPush({type:'announcements'});
+      if(pending.emailNotify) scheduleCloudPush({type:'emailNotify'});
     }
     persistPendingPush();
     updatePendingSyncBannerDom();
@@ -2036,6 +2053,7 @@ function applyCloudSnapshot(cloud, lightweight){
   var skipMeta = (VIEW.screen === 'teacherSetup') || CLOUD_META_DIRTY; // 학교/학급 정보를 막 수정 중이거나(화면) 아직 전송 중/전송 예정(CLOUD_META_DIRTY)이면 건드리지 않음
   var skipDeadlines = CLOUD_DEADLINES_DIRTY; // 마감 기한을 막 전송 중/전송 예정이면 건드리지 않음 — meta와 독립적으로 보호
   var skipAnnouncements = CLOUD_ANNOUNCEMENTS_DIRTY; // 안내 메시지를 막 전송 중/전송 예정이면 건드리지 않음 — meta/deadlines와 독립적으로 보호
+  var skipEmailNotify = CLOUD_EMAILNOTIFY_DIRTY; // 삭제 알림 이메일 설정을 막 전송 중/전송 예정이면 건드리지 않음 — 역시 독립적으로 보호
   // 실제로 값이 달라졌을 때만 changed를 true로 표시합니다 — 그래야 7초마다
   // 도는 폴링이 "아무 변화도 없는데" 매번 화면을 다시 그려서, 마침 누군가
   // 입력 중이던 화면의 포커스/커서 위치를 흔드는 일을 막을 수 있습니다.
@@ -2066,6 +2084,12 @@ function applyCloudSnapshot(cloud, lightweight){
     var newAnnouncements = cloud.announcements || STATE.announcements || [];
     if(JSON.stringify(newAnnouncements) !== JSON.stringify(STATE.announcements||[])){
       STATE.announcements = newAnnouncements;
+      changed = true;
+    }
+  }
+  if(!skipEmailNotify && cloud.emailNotify){
+    if(JSON.stringify(cloud.emailNotify) !== JSON.stringify(STATE.emailNotify||null)){
+      STATE.emailNotify = cloud.emailNotify;
       changed = true;
     }
   }
@@ -2292,7 +2316,7 @@ function cloudStatusHtml(){
 function hasUnconfirmedCloudChanges(){
   return !!(CLOUD_ENABLED && (
     Object.keys(CLOUD_DIRTY_IDS||{}).length > 0 ||
-    CLOUD_META_DIRTY || CLOUD_DEADLINES_DIRTY || CLOUD_ANNOUNCEMENTS_DIRTY || CLOUD_FULL_PUSH_DIRTY
+    CLOUD_META_DIRTY || CLOUD_DEADLINES_DIRTY || CLOUD_ANNOUNCEMENTS_DIRTY || CLOUD_EMAILNOTIFY_DIRTY || CLOUD_FULL_PUSH_DIRTY
   ));
 }
 /**
@@ -2340,10 +2364,16 @@ function defaultState(){
     // 만 받아보고, 이 값이 실제로 바뀐 걸 확인했을 때만 그 즉시 한 번 전체
     // 트리를 이어서 받아옵니다 — applyCloudSnapshot/pullFromCloud 참고.
     studentsRev: 0,
-    announcements: [] // 교사가 보낸 안내 메시지(피드백과는 별개) — {id, text, createdAt,
+    announcements: [], // 교사가 보낸 안내 메시지(피드백과는 별개) — {id, text, createdAt,
                        // authorName, targetIds} 목록. targetIds가 null이면 전체 학생
                        // 대상, 배열이면 그 학번들만 대상입니다. 학생은 로그인할 때 자신에게
                        // 해당하는 것 중 아직 못 본 것을 팝업으로 봅니다(checkNewAnnouncements 참고).
+    // 학생 삭제(휴지통 이동·완전삭제) 알림 메일 설정 — meta 안에 넣지 않고 이렇게
+    // 독립된 최상위 필드로 두는 이유는 meta/deadlines/announcements를 서로 분리해 둔
+    // 것과 완전히 같습니다: meta를 건드리는 다른 동작(교사 인증, 학생 추가 등)이
+    // 이 기기에 캐시된(어쩌면 오래된) 이메일 알림 설정값까지 같이 덮어써서, 다른
+    // 선생님이 방금 새로 설정한 값을 흔적도 없이 되돌려버리는 사고를 막기 위함.
+    emailNotify: { enabled:false, serviceId:'', templateId:'', publicKey:'', toEmail:'', updatedAt:t }
   };
 }
 function newStudent(studentId,name){
@@ -2455,7 +2485,9 @@ function persistPendingPush(){
       // 바뀌어 있다면 — 이 기기의 오래된 로컬 값을 무작정 재전송해 그 더
       // 최신 변경을 덮어쓰지 않기 위한 비교 기준입니다(init() 참고).
       metaUpdatedAt: (STATE.meta && STATE.meta.updatedAt) || null,
-      deadlinesUpdatedAt: (STATE.deadlines && STATE.deadlines.updatedAt) || null
+      deadlinesUpdatedAt: (STATE.deadlines && STATE.deadlines.updatedAt) || null,
+      emailNotify: CLOUD_EMAILNOTIFY_DIRTY,
+      emailNotifyUpdatedAt: (STATE.emailNotify && STATE.emailNotify.updatedAt) || null
     });
   }catch(e){}
 }
@@ -2485,6 +2517,10 @@ function migrateState(state){
   }
   if(state.meta.region===undefined){ state.meta.region = ''; changed = true; }
   if(state.meta.schoolName===undefined){ state.meta.schoolName = ''; changed = true; }
+  if(!state.emailNotify){
+    state.emailNotify = { enabled:false, serviceId:'', templateId:'', publicKey:'', toEmail:'', updatedAt: state.meta.updatedAt || nowISO() };
+    changed = true;
+  }
   // 방어적 정리: 학생 명단(state.students)의 키도 "실제 5자리 학번" 형태만
   // 들어있어야 합니다. 위 deletedStudentIds와 같은 과거 버전의 문제로, 학번이
   // 아닌 값(학생 이름, 과목명 등)이 학생 키로 통째로 잘못 들어간 적이
@@ -3110,6 +3146,42 @@ function backupRestoreHtml(){
 }
 
 /**
+ * 학생 명단에서 "휴지통으로 이동" 또는 "완전삭제"(보관기간 경과로 인한
+ * 자동삭제 포함)가 일어날 때마다 이메일로 알림을 보내는 기능의 설정
+ * 카드입니다. 이 사이트는 서버가 없는 단일 파일 구조라 카카오톡 "나에게
+ * 보내기"처럼 로그인·토큰 발급이 필요한 방식은 안정적으로 쓰기 어려워서
+ * (토큰 교환 단계가 보통 서버에서 이뤄지도록 설계되어 있음), 브라우저에서
+ * 직접(서버 없이) 메일을 보낼 수 있게 만들어진 EmailJS 서비스를 대신
+ * 사용합니다. emailjs.com에서 무료로 가입해 이메일 서비스(Gmail 등)를
+ * 연결하고, 이메일 템플릿을 하나 만든 뒤, 거기서 나오는 Service ID·
+ * Template ID·Public Key를 아래 칸에 붙여넣으면 됩니다. 템플릿을 만들 때는
+ * {{student_id}}, {{student_name}}, {{action}}, {{performed_by}},
+ * {{timestamp}}, {{app_name}}, {{note}} 변수를 원하는 곳에 넣어 쓰면
+ * 됩니다(sendDeleteNotificationEmail 참고). 무료 요금제는 한 달에 200건까지
+ * 보낼 수 있어 이 용도로는 충분합니다.
+ */
+function emailNotifyHtml(){
+  var cfg = STATE.emailNotify || {};
+  return '<div class="card tight">' +
+    '<div class="hgroup"><h4 style="margin:0;">📧 삭제 알림 이메일 설정</h4></div>' +
+    '<p class="faint" style="margin:-2px 0 8px;">학생을 "휴지통으로 이동"하거나 "완전삭제"할 때(보관기간 7일이 지나 자동으로 삭제될 때 포함) 지정한 이메일로 바로 알림을 보냅니다. 서버 없이 브라우저에서 바로 메일을 보내주는 무료 서비스 <b>EmailJS</b>(emailjs.com)를 사용합니다 — 가입 후 이메일 서비스 연결과 템플릿 작성이 먼저 필요해요.</p>' +
+    '<form data-form="email-notify-settings">' +
+      '<div class="row" style="gap:8px;flex-wrap:wrap;">' +
+        '<div class="field" style="flex:1;min-width:160px;"><label>Service ID</label><input type="text" name="serviceId" value="'+escapeHtml(cfg.serviceId||'')+'" placeholder="service_xxxxxxx"></div>' +
+        '<div class="field" style="flex:1;min-width:160px;"><label>Template ID</label><input type="text" name="templateId" value="'+escapeHtml(cfg.templateId||'')+'" placeholder="template_xxxxxxx"></div>' +
+        '<div class="field" style="flex:1;min-width:200px;"><label>Public Key</label><input type="text" name="publicKey" value="'+escapeHtml(cfg.publicKey||'')+'" placeholder="emailjs.com 계정 > Account 탭"></div>' +
+        '<div class="field" style="flex:1;min-width:200px;"><label>알림 받을 이메일</label><input type="email" name="toEmail" value="'+escapeHtml(cfg.toEmail||'')+'" placeholder="you@example.com"></div>' +
+      '</div>' +
+      '<label class="small" style="display:inline-flex;align-items:center;gap:6px;margin-top:8px;"><input type="checkbox" name="enabled"'+(cfg.enabled?' checked':'')+'> 삭제 시 이메일 알림 받기</label>' +
+      '<div style="display:flex;gap:8px;flex-wrap:wrap;margin-top:8px;">' +
+        '<button type="submit" class="small">설정 저장</button>' +
+        '<button type="button" class="small ghost" data-action="send-test-notify-email">테스트 메일 보내기</button>' +
+      '</div>' +
+    '</form>' +
+  '</div>';
+}
+
+/**
  * 과제 피드백과는 별개로, 교사가 학생에게 사이트 이용 안내·공지를 보낼 수
  * 있는 기능입니다. "전체 학생" 또는 "원하는 학생 선택" 중 하나로 대상을
  * 고를 수 있고, 학생은 다음 로그인 때 팝업으로 봅니다(checkNewAnnouncements
@@ -3256,6 +3328,7 @@ function screenTeacherDashboard(){
   return masthead(currentTeacherName()) +
   teacherRosterHtml() +
   backupRestoreHtml() +
+  emailNotifyHtml() +
   '<div class="card">' +
     '<div class="hgroup"><h3 style="margin:0;">단계별 제출 기한</h3><button class="small" data-action="edit-subject">학급 정보 수정</button></div>' +
     '<form data-form="deadlines">' +
@@ -4474,6 +4547,7 @@ function handleAction(action, el){
     case 'restore-student': doRestoreStudent(el.getAttribute('data-id')); break;
     case 'purge-student-now': doPurgeStudentNow(el.getAttribute('data-id')); break;
     case 'export-backup': doExportBackup(); break;
+    case 'send-test-notify-email': doSendTestNotifyEmail(); break;
     case 'approve-stage': doApproveStage(el.getAttribute('data-stage')); break;
     case 'final-approve': doApproveFinal(); break;
     case 'reopen-stage': doReopenStage(el.getAttribute('data-stage')); break;
@@ -4752,6 +4826,16 @@ function handleForm(kind, form){
     // 교사 명단이 오래됐더라도, 기한만 저장할 때는 그게 같이 실려 나가
     // 다른 선생님이 추가한 정보를 지워버리는 일이 없도록.
     saveState(true, {type:'deadlines'}).then(function(){ render(); toast('기한이 저장되었습니다.'); });
+  } else if(kind==='email-notify-settings'){
+    STATE.emailNotify = {
+      enabled: !!fd.get('enabled'),
+      serviceId: (fd.get('serviceId')||'').toString().trim(),
+      templateId: (fd.get('templateId')||'').toString().trim(),
+      publicKey: (fd.get('publicKey')||'').toString().trim(),
+      toEmail: (fd.get('toEmail')||'').toString().trim(),
+      updatedAt: nowISO()
+    };
+    saveState(true, {type:'emailNotify'}).then(function(){ render(); toast('이메일 알림 설정이 저장되었습니다.'); });
   } else if(kind==='restore-partial'){
     var partialFile = fd.get('backupFile');
     var partialIdsText = (fd.get('studentIds')||'').toString();
@@ -5267,6 +5351,7 @@ function doDeleteStudent(studentId){
   student.deletedBy = currentTeacherName();
   if(VIEW.studentId === studentId) VIEW.studentId = null;
   VIEW.screen = 'teacherDashboard';
+  sendDeleteNotificationEmail(studentId, student.name, '휴지통으로 이동', {performedBy: student.deletedBy});
   saveState(true, {type:'student', id: studentId}).then(function(){
     render();
     toast(student.name+' 학생을 휴지통으로 옮겼습니다. '+TRASH_RETENTION_DAYS+'일 안에는 복원할 수 있어요.');
@@ -5343,6 +5428,11 @@ function hardDeleteStudent(studentId, silent){
   var student = STATE.students[studentId];
   if(!student) return;
   var studentName = student.name;
+  var trashedBy = student.deletedBy || null; // 원래 휴지통으로 옮긴 사람(자동 삭제라면 "실행한 사람"이 따로 없으므로 참고용)
+  sendDeleteNotificationEmail(studentId, studentName, silent ? '완전삭제(보관기간 7일 경과로 자동삭제)' : '완전삭제', {
+    performedBy: silent ? ('자동 삭제'+(trashedBy?(' · 휴지통으로 옮긴 사람: '+trashedBy):'')) : currentTeacherName(),
+    note: silent ? '교사가 직접 누른 것이 아니라, 휴지통 보관기간('+TRASH_RETENTION_DAYS+'일)이 지나 자동으로 삭제되었습니다.' : ''
+  });
   delete STATE.students[studentId];
   if(!STATE.meta.deletedStudentIds) STATE.meta.deletedStudentIds = [];
   if(STATE.meta.deletedStudentIds.indexOf(studentId) === -1){
@@ -5510,6 +5600,73 @@ function doUploadRosterExcel(file){
     });
   }).catch(function(err){
     toast('엑셀 파일을 읽는 중 문제가 발생했어요. .xlsx 형식이 맞는지, 파일이 손상되지 않았는지 확인해 주세요.');
+  });
+}
+
+/**
+ * 학생을 "휴지통으로 이동"하거나 "완전삭제"(자동 삭제 포함)할 때마다 호출해
+ * 설정된 이메일로 알림을 보냅니다. EmailJS(emailjs.com)를 이용해 서버 없이
+ * 브라우저에서 바로 메일을 보냅니다 — 반드시 "best-effort"(되면 좋고, 안
+ * 되도 그만)로만 동작해야 합니다: 이 함수가 실패하거나 느려도 실제 삭제
+ * 동작 자체(화면 전환, toast 등)는 전혀 막거나 늦춰서는 안 됩니다. 그래서
+ * 호출부에서 await하지 않고 그냥 "발사하고 잊기(fire-and-forget)"로 부르고,
+ * 내부에서 일어나는 모든 오류를 조용히 삼킵니다(교사에게 알림 발송 실패를
+ * 매번 알리면, 정작 중요한 삭제 결과 안내보다 방해가 됩니다).
+ */
+function sendDeleteNotificationEmail(studentId, studentName, action, extra){
+  try{
+    var cfg = STATE.emailNotify;
+    if(!cfg || !cfg.enabled) return;
+    if(!cfg.serviceId || !cfg.templateId || !cfg.publicKey || !cfg.toEmail) return;
+    if(typeof emailjs === 'undefined') return; // SDK가 로드되지 못한 경우(오프라인 등) 조용히 건너뜀
+    emailjs.init({publicKey: cfg.publicKey});
+    var params = {
+      to_email: cfg.toEmail,
+      student_id: studentId || '',
+      student_name: studentName || '',
+      action: action || '',
+      performed_by: (extra && extra.performedBy) || currentTeacherName(),
+      timestamp: fmtDateTime(nowISO()),
+      app_name: (STATE.meta && STATE.meta.subjectName) || '탐구 일지',
+      note: (extra && extra.note) || ''
+    };
+    emailjs.send(cfg.serviceId, cfg.templateId, params).catch(function(err){
+      console.warn('[emailNotify] 전송 실패(조용히 무시):', err);
+    });
+  }catch(e){
+    console.warn('[emailNotify] 오류(조용히 무시):', e);
+  }
+}
+
+/**
+ * "테스트 메일 보내기" 버튼 — 실제 삭제 없이 설정이 맞게 되어 있는지
+ * 확인해볼 수 있도록, 가짜 학생 정보로 알림 메일을 한 번 보내 봅니다.
+ */
+function doSendTestNotifyEmail(){
+  var cfg = STATE.emailNotify;
+  if(!cfg || !cfg.serviceId || !cfg.templateId || !cfg.publicKey || !cfg.toEmail){
+    toast('먼저 Service ID · Template ID · Public Key · 받을 이메일을 모두 입력하고 "설정 저장"을 눌러주세요.');
+    return;
+  }
+  if(typeof emailjs === 'undefined'){
+    toast('메일 발송 기능을 불러오지 못했습니다. 인터넷 연결을 확인한 뒤 새로고침해서 다시 시도해주세요.');
+    return;
+  }
+  toast('테스트 메일을 보내는 중…');
+  emailjs.init({publicKey: cfg.publicKey});
+  emailjs.send(cfg.serviceId, cfg.templateId, {
+    to_email: cfg.toEmail,
+    student_id: '00000',
+    student_name: '테스트 학생',
+    action: '테스트 알림(실제 삭제 아님)',
+    performed_by: currentTeacherName(),
+    timestamp: fmtDateTime(nowISO()),
+    app_name: (STATE.meta && STATE.meta.subjectName) || '탐구 일지',
+    note: '이 메일이 도착했다면 설정이 정상입니다.'
+  }).then(function(){
+    toast('테스트 메일을 보냈습니다. 받은편지함(스팸함도)을 확인해보세요.');
+  }).catch(function(err){
+    toast('테스트 메일 전송에 실패했습니다. Service ID·Template ID·Public Key가 정확한지 확인해주세요. ('+((err&&err.text)||err)+')');
   });
 }
 
@@ -5763,10 +5920,13 @@ function init(){
     if(pendingPush){
       var cloudMetaUpdatedAt = cloud && cloud.meta && cloud.meta.updatedAt;
       var cloudDeadlinesUpdatedAt = cloud && cloud.deadlines && cloud.deadlines.updatedAt;
+      var cloudEmailNotifyUpdatedAt = cloud && cloud.emailNotify && cloud.emailNotify.updatedAt;
       var localMetaIsNewer = !!pendingPush.metaUpdatedAt && (!cloudMetaUpdatedAt || new Date(pendingPush.metaUpdatedAt).getTime() > new Date(cloudMetaUpdatedAt).getTime());
       var localDeadlinesIsNewer = !!pendingPush.deadlinesUpdatedAt && (!cloudDeadlinesUpdatedAt || new Date(pendingPush.deadlinesUpdatedAt).getTime() > new Date(cloudDeadlinesUpdatedAt).getTime());
+      var localEmailNotifyIsNewer = !!pendingPush.emailNotifyUpdatedAt && (!cloudEmailNotifyUpdatedAt || new Date(pendingPush.emailNotifyUpdatedAt).getTime() > new Date(cloudEmailNotifyUpdatedAt).getTime());
       if(pendingPush.meta && localMetaIsNewer) scheduleCloudPush({type:'meta'});
       if(pendingPush.deadlines && localDeadlinesIsNewer) scheduleCloudPush({type:'deadlines'});
+      if(pendingPush.emailNotify && localEmailNotifyIsNewer) scheduleCloudPush({type:'emailNotify'});
       if(pendingPush.ids && pendingPush.ids.length) scheduleCloudPush({type:'students', ids: pendingPush.ids});
     }
     var cloudApplied = false;
