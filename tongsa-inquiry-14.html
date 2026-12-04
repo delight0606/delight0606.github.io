@@ -1110,7 +1110,7 @@ function closeCelebration(){
 // 돌아갑니다. 화면 맨 아래(처음 화면)에 작게 표시되니, "분명히 새 파일을
 // 올렸는데 왜 안 고쳐졌지?" 싶을 때 이 문구를 알려주시면 실제로 새 코드가
 // 적용된 상태인지 바로 확인할 수 있습니다.
-var APP_BUILD_VERSION = '2026-12-04-presentation-celebration-log-merge-protection';
+var APP_BUILD_VERSION = '2026-12-04-meta-announcements-merge-protection';
 
 /* ============================== IndexedDB ============================== */
 var DB_NAME = 'inquiry_tracker_db_v1';
@@ -1600,6 +1600,122 @@ function unionIds(a, b){
   (b||[]).forEach(function(id){ if(result.indexOf(id)===-1) result.push(id); });
   return result;
 }
+// hardDeleteStudent가 meta.deletedStudentIds에 학번을 추가하는 것과는 반대로,
+// reviveFromTombstone/doRestorePartialBackup은 명시적으로 특정 학번을 그
+// 목록에서 "빼는" 유일한 두 지점입니다. 바로 아래 buildSafeMetaForPush가
+// deletedStudentIds를 합집합으로 합칠 때, 지금 이 기기가 막 되살리는 중인
+// 학번까지 합집합 때문에 도로 끼어들면 안 되므로, 그 두 지점이 여기에 잠깐
+// 표시해 두고(영구 저장 없이, 이 기기의 메모리에만) buildSafeMetaForPush가
+// 합집합 이후 다시 걸러냅니다.
+var META_TOMBSTONE_REVIVALS = {};
+/**
+ * meta를 내보내기 직전에 서버의 현재 meta를 한 번 더 받아와 안전하게 합칩니다.
+ * 지금까지는 그냥 "이 기기가 아는 STATE.meta"를 통째로 PATCH에 실어 보냈는데,
+ * meta 안에는 여러 선생님이 서로 다른 기기에서 동시에 독립적으로 건드릴 수
+ * 있는 항목(가장 심각한 건 deletedStudentIds — 완전삭제된 학번 목록 — 와
+ * teachers 교사 명단)이 섞여 있습니다. 예를 들어 교사 A와 B가 거의 동시에
+ * 각자 다른 학생을 완전삭제하면, 두 기기 모두 "자신이 아는 meta"에 자기
+ * 학번만 추가해 통째로 push하므로, 나중에 도착한 쪽이 먼저 도착한 쪽의
+ * 추가를 그대로 덮어써 조용히 사라지게 할 수 있었습니다 — 이번 세션 초반에
+ * 조사했던 "이유 없이 학생이 되살아나거나 삭제 기록이 사라지는" 사고와 정확히
+ * 같은 모양의 위험입니다.
+ *
+ * 그래서: deletedStudentIds/teachers처럼 "한쪽이라도 추가했으면 계속
+ * 남아있어야 하는" 목록은 합집합으로 합치고(단, 이번에 명시적으로 되살리는
+ * 중인 학번은 META_TOMBSTONE_REVIVALS로 제외), 학교/과목/학급 이름이나 교사
+ * 비밀번호처럼 "값 하나"인 나머지 설정은 meta.updatedAt이 더 최근인 쪽을
+ * 그대로 채택합니다. 받아오기 자체가 실패하면(네트워크 등) 안전하게 "이
+ * 기기가 아는 값 그대로 보낸다"는 예전 동작으로 되돌아갑니다 — 실패해도
+ * 기존 재시도 체계가 있으므로 완전히 막히지는 않습니다.
+ */
+function buildSafeMetaForPush(){
+  if(!CLOUD_ENABLED) return Promise.resolve(STATE.meta);
+  return cloudFetchJSON(CLOUD_BASE + '/meta.json', {method:'GET'}, 5000).then(function(remoteMeta){
+    if(!remoteMeta || typeof remoteMeta !== 'object') return STATE.meta;
+    var localUpdated = STATE.meta.updatedAt ? new Date(STATE.meta.updatedAt).getTime() : 0;
+    var remoteUpdated = remoteMeta.updatedAt ? new Date(remoteMeta.updatedAt).getTime() : 0;
+    var base = JSON.parse(JSON.stringify((remoteUpdated > localUpdated) ? remoteMeta : STATE.meta));
+    base.deletedStudentIds = unionIds(STATE.meta.deletedStudentIds, remoteMeta.deletedStudentIds).filter(function(id){
+      return !META_TOMBSTONE_REVIVALS[id];
+    });
+    base.teachers = unionIds(STATE.meta.teachers, remoteMeta.teachers);
+    return base;
+  }).catch(function(){ return STATE.meta; });
+}
+/**
+ * announcements(교사가 보낸 안내 메시지)도 지금까지 통째로 덮어써졌습니다 —
+ * 삭제 기능이 없는 "추가만 되는" 목록인데도요. 두 선생님이 거의 동시에 각자
+ * 다른 안내를 보내면, 늦게 도착한 쪽의 push가 먼저 도착한 안내를 통째로
+ * 지워버려 그 선생님은 "보냈다"는 안내는 봤지만 학생들에게는 끝내 전달되지
+ * 않는 사고로 이어질 수 있었습니다. id 기준으로 합쳐서 양쪽이 보낸 안내가
+ * 모두 남도록 합니다.
+ */
+function buildSafeAnnouncementsForPush(){
+  if(!CLOUD_ENABLED) return Promise.resolve(STATE.announcements);
+  return cloudFetchJSON(CLOUD_BASE + '/announcements.json', {method:'GET'}, 5000).then(function(remoteAnnouncements){
+    if(!remoteAnnouncements || !remoteAnnouncements.length) return STATE.announcements;
+    var byId = {};
+    remoteAnnouncements.forEach(function(a){ if(a && a.id) byId[a.id] = a; });
+    (STATE.announcements||[]).forEach(function(a){ if(a && a.id) byId[a.id] = a; });
+    var merged = Object.keys(byId).map(function(id){ return byId[id]; });
+    merged.sort(function(a,b){ return new Date(a.createdAt).getTime() - new Date(b.createdAt).getTime(); });
+    return merged;
+  }).catch(function(){ return STATE.announcements; });
+}
+/**
+ * buildSafeMetaForPush/buildSafeAnnouncementsForPush의 union-merge만으로는
+ * 막을 수 없는 틈이 하나 남아 있습니다: 두 기기의 "받아오기(GET)"가 서로
+ * 상대방의 "쓰기(PUT/PATCH)"보다 먼저 일어나면(둘 다 서로의 최신 변경을
+ * 아직 못 본 채로 각자 합친 결과를 쓰면), 나중에 도착한 쪽의 PATCH가 먼저
+ * 도착한 쪽의 추가 내용을 그대로 덮어써 조용히 사라지게 할 수 있습니다 —
+ * union-merge는 "같은 GET 결과를 바탕으로 합치면 안전하다"는 전제이지,
+ * 두 GET이 서로를 못 보고 거의 동시에 일어나는 경우(진짜 경쟁 상태)까지
+ * 막아주진 못합니다. pushStudentRecordSafely가 이미 verifyStudentWriteLanded/
+ * scheduleDelayedWriteRecheck로 쓰고 나서 다시 읽어 확인하는 것과 같은
+ * 이유로, meta/announcements도 쓰고 나서 짧게 기다렸다가 다시 읽어 "내가
+ * 방금 추가하려던 것"이 실제로 남아있는지 확인하고, 없다면 처음부터(새로
+ * GET → 합치기 → 쓰기) 한 번 더 시도합니다.
+ */
+var META_VERIFY_TIMER = null;
+function scheduleMetaVerify(expectedDeletedIds, expectedTeachers, attemptsLeft){
+  attemptsLeft = (attemptsLeft===undefined) ? 2 : attemptsLeft;
+  clearTimeout(META_VERIFY_TIMER);
+  META_VERIFY_TIMER = setTimeout(function(){
+    cloudFetchJSON(CLOUD_BASE + '/meta.json', {method:'GET'}, 6000).then(function(remoteMeta){
+      var ids = (remoteMeta && remoteMeta.deletedStudentIds) || [];
+      var teachers = (remoteMeta && remoteMeta.teachers) || [];
+      var lost = (expectedDeletedIds||[]).some(function(id){ return ids.indexOf(id)===-1; }) ||
+        (expectedTeachers||[]).some(function(t){ return teachers.indexOf(t)===-1; });
+      if(lost && attemptsLeft > 0){
+        buildSafeMetaForPush().then(function(freshSafeMeta){
+          STATE.meta = freshSafeMeta;
+          return cloudPush({meta: freshSafeMeta}).then(function(ok){
+            if(ok) scheduleMetaVerify(freshSafeMeta.deletedStudentIds, freshSafeMeta.teachers, attemptsLeft - 1);
+          });
+        });
+      }
+    }).catch(function(){});
+  }, 900);
+}
+var ANNOUNCEMENTS_VERIFY_TIMER = null;
+function scheduleAnnouncementsVerify(expectedIds, attemptsLeft){
+  attemptsLeft = (attemptsLeft===undefined) ? 2 : attemptsLeft;
+  clearTimeout(ANNOUNCEMENTS_VERIFY_TIMER);
+  ANNOUNCEMENTS_VERIFY_TIMER = setTimeout(function(){
+    cloudFetchJSON(CLOUD_BASE + '/announcements.json', {method:'GET'}, 6000).then(function(remoteAnnouncements){
+      var ids = (remoteAnnouncements||[]).map(function(a){ return a && a.id; });
+      var lost = (expectedIds||[]).some(function(id){ return ids.indexOf(id)===-1; });
+      if(lost && attemptsLeft > 0){
+        buildSafeAnnouncementsForPush().then(function(freshSafeAnnouncements){
+          STATE.announcements = freshSafeAnnouncements;
+          return cloudPush({announcements: freshSafeAnnouncements}).then(function(ok){
+            if(ok) scheduleAnnouncementsVerify(freshSafeAnnouncements.map(function(a){ return a.id; }), attemptsLeft - 1);
+          });
+        });
+      }
+    }).catch(function(){});
+  }, 900);
+}
 /**
  * 학생 한 명의 기록(students/$id)을 "안전하게" 저장합니다. 단순히 통째로
  * PATCH/PUT하면, 받아와서(mergeTimelines) 합친 뒤 실제로 쓰기까지 걸리는
@@ -1655,7 +1771,19 @@ function pushStudentRecordSafely(id, attemptsLeft){
     // 아직 모르는 경우가 실제 사고 패턴이었으므로 그걸로는 부족합니다.
     // 그래서 remote가 비어 있을 때만(=흔치 않은 경우라 비용이 작음) 서버의
     // meta.deletedStudentIds를 한 번 더 직접 확인한 뒤에 진행합니다.
-    var tombstoneCheck = remoteVal ? Promise.resolve(false) :
+    //
+    // ★ 되살리는 중인 학번은 이 2단계 확인에서 제외합니다 ★ — reviveFromTombstone/
+    // doRestorePartialBackup은 로컬 STATE.meta.deletedStudentIds에서 이 학번을
+    // 이미 지웠지만, 그 변경이 담긴 meta PATCH는 이 학생 레코드 PUT과 같은
+    // flushCloudPush 사이클에서 "병렬로" 전송됩니다(동시에 보내짐) — 즉 이
+    // 2단계 확인이 meta PATCH보다 먼저 도착하면, 서버는 아직 옛 값(이 학번이
+    // 여전히 tombstoned)을 들고 있어서 방금 되살린 학생을 "아직도 삭제돼야
+    // 할 학번"으로 오인해 again 지워버릴 수 있었습니다 — reviveFromTombstone이
+    // 되살리자마자 그 자리에서 다시 사라지는 사고입니다. buildSafeMetaForPush가
+    // 합집합 단계에서 이미 META_TOMBSTONE_REVIVALS를 믿고 제외하는 것과
+    // 똑같은 이유로, 여기서도 이 기기가 지금 막 되살리는 중이라고 표시해 둔
+    // 학번은 서버에 다시 묻지 않고 그대로 신뢰합니다.
+    var tombstoneCheck = (remoteVal || META_TOMBSTONE_REVIVALS[id]) ? Promise.resolve(false) :
       cloudFetchJSON(CLOUD_BASE + '/meta/deletedStudentIds.json', {method:'GET'}, 5000)
         .then(function(ids){ return !!(ids && ids.indexOf(id) !== -1); })
         .catch(function(){ return false; }); // 확인 자체가 실패하면(네트워크 등) 안전하게 "일단 보내지 않음"보다는 기존 동작 유지 — 아래 재시도 체계가 있으므로
@@ -2051,21 +2179,40 @@ function flushCloudPush(){
   // 하나만 바뀌었을 때 바뀌지 않은 쪽까지 "이 기기가 기억하는 값"으로 같이
   // 덮어써버리는 사고(교사 로그인이 옛 마감 기한을 되돌리거나, 기한 저장이
   // 이 기기에 없던 다른 선생님 명단을 지워버리는 등)를 막기 위함입니다.
-  if(pending.meta){ patch.meta = STATE.meta; anyMeta = true; }
-  if(pending.deadlines){ patch.deadlines = STATE.deadlines; anyMeta = true; }
-  if(pending.announcements){ patch.announcements = STATE.announcements; anyMeta = true; }
-  if(pending.emailNotify){ patch.emailNotify = STATE.emailNotify; anyMeta = true; }
-  // 학생 기록을 하나라도 내보낼 때는 studentsRev도 함께 새 값으로 갱신합니다
-  // — 교사 화면들이 평소엔 가벼운 폴링만 하다가, 이 표식이 바뀐 걸 보고서야
-  // 전체 트리를 한 번 더 받아오게 하기 위한 신호입니다. 학생 기록 자체는
-  // 이제 각자 따로(위 studentPushes) 전송되므로, 이건 그냥 "뭔가 바뀌었다"는
-  // 가벼운 신호일 뿐입니다.
-  if(idsToSend.length){
-    STATE.studentsRev = nowISO() + '-' + Math.random().toString(36).slice(2,8);
-    patch.studentsRev = STATE.studentsRev;
-    anyMeta = true;
-  }
-  var metaPush = anyMeta ? cloudPush(patch) : Promise.resolve(true);
+  //
+  // meta/announcements는 추가로 buildSafeMetaForPush/buildSafeAnnouncementsForPush로
+  // 서버의 현재 값과 한 번 더 안전하게 합친 뒤에야 patch에 실립니다 — 그
+  // 두 함수의 설명 참고(여러 선생님이 거의 동시에 서로 다른 학생을
+  // 완전삭제하거나 서로 다른 안내를 보내는 경우를 보호합니다).
+  anyMeta = pending.meta || pending.deadlines || pending.announcements || pending.emailNotify || !!idsToSend.length;
+  var metaPush = !anyMeta ? Promise.resolve(true) : Promise.all([
+    pending.meta ? buildSafeMetaForPush() : Promise.resolve(null),
+    pending.announcements ? buildSafeAnnouncementsForPush() : Promise.resolve(null)
+  ]).then(function(safe){
+    if(pending.meta){ STATE.meta = safe[0]; patch.meta = STATE.meta; }
+    if(pending.deadlines){ patch.deadlines = STATE.deadlines; }
+    if(pending.announcements){ STATE.announcements = safe[1]; patch.announcements = STATE.announcements; }
+    if(pending.emailNotify){ patch.emailNotify = STATE.emailNotify; }
+    // 학생 기록을 하나라도 내보낼 때는 studentsRev도 함께 새 값으로 갱신합니다
+    // — 교사 화면들이 평소엔 가벼운 폴링만 하다가, 이 표식이 바뀐 걸 보고서야
+    // 전체 트리를 한 번 더 받아오게 하기 위한 신호입니다. 학생 기록 자체는
+    // 이제 각자 따로(위 studentPushes) 전송되므로, 이건 그냥 "뭔가 바뀌었다"는
+    // 가벼운 신호일 뿐입니다.
+    if(idsToSend.length){
+      STATE.studentsRev = nowISO() + '-' + Math.random().toString(36).slice(2,8);
+      patch.studentsRev = STATE.studentsRev;
+    }
+    return cloudPush(patch).then(function(ok){
+      // 방금 쓴 내용이 거의 동시에 벌어진 다른 기기의 (읽기 시점이 더 이른)
+      // 쓰기에 가려지지 않았는지 짧게 뒤에 다시 확인합니다 — 위
+      // scheduleMetaVerify/scheduleAnnouncementsVerify 설명 참고.
+      if(ok){
+        if(pending.meta) scheduleMetaVerify(safe[0].deletedStudentIds, safe[0].teachers);
+        if(pending.announcements) scheduleAnnouncementsVerify(safe[1].map(function(a){ return a.id; }));
+      }
+      return ok;
+    });
+  });
 
   if(!idsToSend.length && !anyMeta) return;
   Promise.all([studentPushes, metaPush]).then(function(results){
@@ -2245,10 +2392,26 @@ function applyCloudSnapshot(cloud, lightweight){
   // 열려 있는 학생(focusedId)은 건드리지 않습니다 — 교사가 보고 있는 중에
   // 화면 아래서 갑자기 사라지면 더 혼란스러울 수 있어서, 다음 화면 전환 때
   // 자연스럽게 정리되도록 둡니다.
+  //
+  // ★ 지금 막 이 기기에서 되살리는 중인(revive) 학번도 건드리지 않습니다 ★ —
+  // 이 deletedIds는 "이번 pull이 받아온 cloud.meta"를 기준으로 하는데,
+  // meta.deletedStudentIds에서 이 학번을 빼는 PATCH와 이 학생을 새로 만들어
+  // 올리는 PUT은 같은 flushCloudPush 주기에서 "병렬로" 전송됩니다 — 즉 그
+  // meta PATCH가 아직 서버에 반영되기 전에(이 함수와는 완전히 무관한, 7초
+  // 주기 폴링 등) 다른 전체 pull이 끼어들면, 서버가 들고 있는 (아직 옛)
+  // deletedStudentIds를 그대로 받아와 방금 막 되살려 로컬에 만든 학생을
+  // 여기서 다시 지워버릴 수 있었습니다 — reviveFromTombstone이 되살리자마자
+  // 바로 그 자리에서 다시 사라지는 사고입니다. 바로 위 "클라우드 스냅샷
+  // 반영" 루프가 CLOUD_DIRTY_IDS에 있는(=이 기기가 막 바꿔서 아직 전송
+  // 중/전송 예정인) 학생은 건드리지 않는 것과 똑같은 이유로, 여기서도
+  // CLOUD_DIRTY_IDS에 있는 학번은 일단 건드리지 않고 남겨 둡니다 — 정말
+  // 삭제된 학생이었다면(되살리는 중이 아니라면) 이 기기의 전송이 끝나
+  // CLOUD_DIRTY_IDS에서 빠지는 즉시, 다음 pull에서 그대로 다시 걸러져
+  // 안전하게 정리됩니다.
   deletedIds.forEach(function(id){
     if(id === focusedId) return;
+    if(CLOUD_DIRTY_IDS[id]) return;
     if(STATE.students[id]){ delete STATE.students[id]; changed = true; }
-    if(CLOUD_DIRTY_IDS[id]) delete CLOUD_DIRTY_IDS[id];
   });
   // 복구(reconciliation): 로컬에는 있지만 이 "성공적으로 읽어온" 클라우드
   // 스냅샷에는 전혀 없는 학생이 있다면, 그 학생의 가입/제출 내용이 지금까지
@@ -5633,6 +5796,10 @@ function hardDeleteStudent(studentId, silent){
 function reviveFromTombstone(id){
   if(STATE.meta.deletedStudentIds && STATE.meta.deletedStudentIds.indexOf(id) !== -1){
     STATE.meta.deletedStudentIds = STATE.meta.deletedStudentIds.filter(function(x){ return x !== id; });
+    // buildSafeMetaForPush가 deletedStudentIds를 서버 값과 합집합으로 합칠 때
+    // 이 학번까지 도로 끼어들지 않도록 표시해 둡니다 — META_TOMBSTONE_REVIVALS
+    // 정의부 주석 참고.
+    META_TOMBSTONE_REVIVALS[id] = true;
     scheduleCloudPush({type:'meta'});
   }
 }
@@ -5923,11 +6090,23 @@ function doRestorePartialBackup(file, ids){
     if(STATE.meta.deletedStudentIds){
       STATE.meta.deletedStudentIds = STATE.meta.deletedStudentIds.filter(function(id){ return found.indexOf(id)===-1; });
     }
+    // buildSafeMetaForPush가 deletedStudentIds를 서버 값과 합집합으로 합칠 때
+    // 이 학번들까지 도로 끼어들지 않도록 표시해 둡니다 — META_TOMBSTONE_REVIVALS
+    // 정의부 주석 참고.
+    found.forEach(function(id){ META_TOMBSTONE_REVIVALS[id] = true; });
     touchMeta();
     CLOUD_META_DIRTY = true;
     updatePendingSyncBannerDom();
     try{ dbSet('state', STATE); }catch(e){}
-    var metaPushPromise = (CLOUD_ENABLED && hadTombstone) ? cloudPush({meta: STATE.meta}) : Promise.resolve(true);
+    // 여기서도 그냥 STATE.meta를 통째로 보내는 대신 buildSafeMetaForPush로
+    // 서버의 현재 meta와 한 번 더 안전하게 합칩니다 — 그 사이 다른 교사
+    // 기기가 (지금 복원 중인 학번과는 다른) 또 다른 학생을 완전삭제해서
+    // meta에 새 tombstone을 추가했을 수도 있는데, 그걸 이 복원 작업이 통째로
+    // 덮어써 지워버리면 안 되기 때문입니다.
+    var metaPushPromise = (CLOUD_ENABLED && hadTombstone) ? buildSafeMetaForPush().then(function(safeMeta){
+      STATE.meta = safeMeta;
+      return cloudPush({meta: STATE.meta});
+    }) : Promise.resolve(true);
     metaPushPromise.then(function(metaOk){
       if(!metaOk){
         updatePendingSyncBannerDom();
