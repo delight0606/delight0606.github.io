@@ -1110,7 +1110,7 @@ function closeCelebration(){
 // 돌아갑니다. 화면 맨 아래(처음 화면)에 작게 표시되니, "분명히 새 파일을
 // 올렸는데 왜 안 고쳐졌지?" 싶을 때 이 문구를 알려주시면 실제로 새 코드가
 // 적용된 상태인지 바로 확인할 수 있습니다.
-var APP_BUILD_VERSION = '2026-12-04-draft-merge-protection';
+var APP_BUILD_VERSION = '2026-12-04-presentation-celebration-log-merge-protection';
 
 /* ============================== IndexedDB ============================== */
 var DB_NAME = 'inquiry_tracker_db_v1';
@@ -1590,6 +1590,16 @@ function mergeTimelines(localTimeline, remoteTimeline){
   merged.sort(function(a,b){ return new Date(a.ts).getTime() - new Date(b.ts).getTime(); });
   return merged;
 }
+// celebratedIds/seenAnnouncementIds처럼 "한쪽이라도 이미 봤다고 표시했으면
+// 계속 그렇게 유지되어야 하는"(한 번 true가 된 건 절대 false로 되돌아가면
+// 안 되는) 목록을 합칠 때 씁니다 — 두 목록의 합집합을 그대로 돌려주므로,
+// 어느 쪽이 더 최근인지 몰라도 항상 안전합니다(둘 중 하나라도 "이미
+// 봤다"고 들고 있으면 합친 결과도 "이미 봤다"로 남습니다).
+function unionIds(a, b){
+  var result = (a||[]).slice();
+  (b||[]).forEach(function(id){ if(result.indexOf(id)===-1) result.push(id); });
+  return result;
+}
 /**
  * 학생 한 명의 기록(students/$id)을 "안전하게" 저장합니다. 단순히 통째로
  * PATCH/PUT하면, 받아와서(mergeTimelines) 합친 뒤 실제로 쓰기까지 걸리는
@@ -1745,6 +1755,56 @@ function pushStudentRecordSafely(id, attemptsLeft){
     // 절대 덮어쓰지 않고 서버 것을 그대로 채택합니다.
     if(remote && remote.value && remote.value.draft){
       local.draft = mergeStageDrafts(local.draft, remote.value.draft);
+    }
+    // presentationEligible(기한 내 최종 제출 여부로 정해지는 "발표 대상"
+    // 플래그)도 draft와 똑같은 모양의 위험이 있었습니다 — 이 값은 학생이
+    // 최종 결과물을 제출하는 바로 그 순간(doSubmitStage)에만 정해지는데,
+    // 그 전까지는 기본값(false)이었던 낡은 로컬 복사본을 들고 있는 다른
+    // 기기(교사 화면 등)가 이 학생에게 피드백을 남기는 등 전혀 상관없는
+    // 이유로 이 학생 레코드를 다시 밀어 올리면, 방금 기한 내에 제출해
+    // true가 된 값이 조용히 다시 false로 되돌아갈 수 있었습니다("분명히
+    // 기한 안에 제출했는데 발표 대상이 아니라고 나온다" 사고로 이어짐).
+    // 이 값은 timeline의 최종 제출 기록(이미 위에서 merge로 안전하게
+    // 합쳐짐)만 보고 그대로 다시 계산할 수 있으므로, 어느 기기가 들고
+    // 있던 값인지와 상관없이 항상 "실제로 merge된 제출 기록"을 유일한
+    // 근거로 다시 구합니다.
+    var finalSubmissions = (local.timeline||[]).filter(function(e){
+      return e && e.stage==='final' && e.type==='submission' && !e.deleted;
+    });
+    if(finalSubmissions.length){
+      finalSubmissions.sort(function(a,b){ return new Date(b.ts).getTime() - new Date(a.ts).getTime(); });
+      local.presentationEligible = !finalSubmissions[0].late;
+    }
+    // celebratedIds(이미 보여준 축하 팝업)/seenAnnouncementIds(이미 읽은
+    // 공지)도 지금까지는 그냥 "이 기기가 아는 값"을 그대로 덮어썼습니다.
+    // 내용이 사라지는 사고는 아니지만(그저 이미 봤던 팝업/공지가 다시
+    // 보이는 정도), 두 목록 다 "한쪽이라도 이미 봤다고 기록했으면 계속
+    // 그래야 하는" 성질이라 합집합으로 합치는 편이 항상 더 안전하고 더
+    // 정확합니다.
+    if(remote && remote.value){
+      if(remote.value.celebratedIds){
+        local.celebratedIds = unionIds(local.celebratedIds, remote.value.celebratedIds);
+      }
+      if(remote.value.seenAnnouncementIds){
+        local.seenAnnouncementIds = unionIds(local.seenAnnouncementIds, remote.value.seenAnnouncementIds);
+      }
+      // accessLog(교사가 보는 "비정상 접속 확인"용 로그인 기록)도 지금까지
+      // 똑같이 통째로 덮어써졌습니다 — 로그 기록이 조용히 빠지면, 교사가
+      // 이상 접속을 확인하려 할 때 정작 필요한 기록이 없을 수 있습니다.
+      // ts+ip로 중복을 제거하며 합친 뒤 최신순으로 최대 50개만 남깁니다
+      // (recordAccessLog와 동일한 보관 개수).
+      if(remote.value.accessLog && remote.value.accessLog.length){
+        var seenLogKeys = {};
+        var combinedLog = (local.accessLog||[]).concat(remote.value.accessLog).filter(function(e){
+          if(!e) return false;
+          var k = e.ts+'|'+e.ip;
+          if(seenLogKeys[k]) return false;
+          seenLogKeys[k] = true;
+          return true;
+        });
+        combinedLog.sort(function(a,b){ return new Date(b.ts).getTime() - new Date(a.ts).getTime(); });
+        local.accessLog = combinedLog.slice(0,50);
+      }
     }
     local.updatedAt = nowISO();
     var payload = studentForCloud(id, local);
