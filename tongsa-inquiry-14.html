@@ -1110,7 +1110,7 @@ function closeCelebration(){
 // 돌아갑니다. 화면 맨 아래(처음 화면)에 작게 표시되니, "분명히 새 파일을
 // 올렸는데 왜 안 고쳐졌지?" 싶을 때 이 문구를 알려주시면 실제로 새 코드가
 // 적용된 상태인지 바로 확인할 수 있습니다.
-var APP_BUILD_VERSION = '2026-12-03-delete-notify-email';
+var APP_BUILD_VERSION = '2026-12-04-draft-merge-protection';
 
 /* ============================== IndexedDB ============================== */
 var DB_NAME = 'inquiry_tracker_db_v1';
@@ -1738,6 +1738,14 @@ function pushStudentRecordSafely(id, attemptsLeft){
       });
       local.stageStatus = mergedStatus;
     }
+    // draft(아직 제출 전, 작성 중인 글) 보호 — 자세한 설명은
+    // mergeStageDrafts 정의부 주석 참고. 이 기기가 그 학생 본인이 아니라면
+    // (교사 화면 등) 이 기기의 local.draft는 그 학생의 실제 최신 작성
+    // 내용이 아니라 예전에 받아와 둔 캐시일 뿐이므로, 서버 쪽이 더 최신이면
+    // 절대 덮어쓰지 않고 서버 것을 그대로 채택합니다.
+    if(remote && remote.value && remote.value.draft){
+      local.draft = mergeStageDrafts(local.draft, remote.value.draft);
+    }
     local.updatedAt = nowISO();
     var payload = studentForCloud(id, local);
     return cloudPutIfMatch(path, payload, remote && remote.etag, 8000).then(function(result){
@@ -2158,6 +2166,13 @@ function applyCloudSnapshot(cloud, lightweight){
     // 뒤에 비교·반영합니다 — 그냥 통째로 바꿔치기하면 방금 올린 사진이
     // 다음 폴링에서 화면에서 사라지는 사고가 납니다.
     var merged = mergeStudentPreservingLocalFiles(STATE.students[id], cloudStudents[id]);
+    // draft(아직 제출 전, 작성 중인 글)도 파일 내용과 똑같이 그냥 통째로
+    // 클라우드 것으로 바꿔치기하면 안 됩니다 — 자세한 설명은
+    // mergeStageDrafts 정의부 주석 참고. 이 기기가 이 학생 레코드에 대해
+    // 더 최신 draft를 들고 있을 수도 있으므로(예: 로그인 화면으로 돌아가기
+    // 직전까지만 해도 focusedId였다가 방금 null이 된 경우 등), 둘 중 단계별로
+    // 더 최근에 수정된 쪽을 그대로 유지합니다.
+    merged.draft = mergeStageDrafts(STATE.students[id] && STATE.students[id].draft, cloudStudents[id] && cloudStudents[id].draft);
     if(JSON.stringify(merged) === JSON.stringify(STATE.students[id])) return;
     STATE.students[id] = merged;
     changed = true;
@@ -2668,7 +2683,56 @@ var DRAFTS = {
   studentSearch:'', // 교사 대시보드 학생 명단 검색창 (applyStudentSearchFilter 참고)
   classFilter:'' // 교사 대시보드 학급(반) 선택 필터 — '' = 전체, 그 외엔 classNum 문자열 또는 'unclassified' (applyStudentSearchFilter 참고)
 };
-function freshStageDraft(){ return { mainText:'', items:[{title:'',description:'',files:[],itemType:''}], tools:[{name:'',reference:''}], editingEntryId:null }; }
+function freshStageDraft(){ return { mainText:'', items:[{title:'',description:'',files:[],itemType:''}], tools:[{name:'',reference:''}], editingEntryId:null, updatedAt:null }; }
+// draft(아직 제출하지 않은, 작성 중인 글)가 "비어 보이는지" 판단합니다 —
+// 아래 mergeStageDrafts에서, updatedAt 시각 기록이 전혀 없는(이 보호 장치가
+// 생기기 전부터 있던) 오래된 draft끼리 비교할 때 최소한의 안전장치로
+// 씁니다: 한쪽은 텅 비어 있고 다른 쪽엔 실제 내용이 있다면, 시각을 몰라도
+// 내용이 있는 쪽을 채택합니다.
+function draftLooksBlank(d){
+  if(!d) return true;
+  var hasMain = !!(d.mainText && String(d.mainText).trim());
+  var hasItems = (d.items||[]).some(function(it){ return it && (it.title || it.description || (it.files && it.files.length) || it.itemType); });
+  var hasTools = (d.tools||[]).some(function(t){ return t && (t.name || t.reference); });
+  return !hasMain && !hasItems && !hasTools;
+}
+/**
+ * draft는 timeline/passwordHash/stageStatus와 달리 지금까지 두 방향(기기→
+ * 클라우드로 올릴 때, 클라우드→기기로 받아올 때) 모두에서 전혀 합쳐지지
+ * 않고 "그 순간 그 기기가 들고 있던 값"을 통째로 그대로 썼습니다. 그런데
+ * 학생이 아닌 기기(교사 화면 등)는 stageDraftStore()의 역할 분기상 실제로는
+ * STATE.students[id].draft를 전혀 건드리지 않으면서도(교사가 타이핑한 내용은
+ * 임시 영역 DRAFTS.stageForm에만 쓰입니다) 그 학생 레코드를 캐시로 들고
+ * 있다가, 피드백·승인 등 draft와 무관한 다른 이유로 그 학생 레코드를 다시
+ * 밀어 올릴 때마다 그 낡은 draft 사본을 그대로 다시 실어 보냈습니다 —
+ * 그 사이 학생 본인 기기에서 한창 작성 중이던(아직 제출 전) 더 최신 내용이
+ * 조용히 덮어써져 사라지는 사고로 이어집니다("1단계는 멀쩡한데 2단계에
+ * 쓰던 내용만 사라졌다" 증상).
+ *
+ * 그래서 단계별로 두 쪽(local/remote) draft의 updatedAt을 비교해 더 최근에
+ * 수정된 쪽을 그대로 채택합니다. 둘 다 시각 기록이 없는(이 보호 장치가
+ * 생기기 전의) 경우에는, 적어도 "한쪽은 비어 있고 다른 쪽엔 실제 내용이
+ * 있다"는 가장 흔한 사고 패턴만이라도 draftLooksBlank로 보수적으로 막아
+ * 줍니다. 푸시(push)와 풀(pull) 양쪽 모두 이 함수로 "둘 중 더 나은 쪽"을
+ * 구하게 해서, 어느 방향으로도 더 최신인 draft가 낡은 사본에 덮어써지는
+ * 일이 없게 합니다.
+ */
+function mergeStageDrafts(localDraft, remoteDraft){
+  var result = {};
+  ['stage1','research','final'].forEach(function(stage){
+    var ld = localDraft && localDraft[stage];
+    var rd = remoteDraft && remoteDraft[stage];
+    if(!ld){ if(rd) result[stage] = rd; return; }
+    if(!rd){ result[stage] = ld; return; }
+    var localStamp = ld.updatedAt ? new Date(ld.updatedAt).getTime() : null;
+    var remoteStamp = rd.updatedAt ? new Date(rd.updatedAt).getTime() : null;
+    var remoteIsNewer = (remoteStamp!==null && (localStamp===null || remoteStamp > localStamp));
+    var bothUntimestamped = (localStamp===null && remoteStamp===null);
+    var localLooksBlankButRemoteHasContent = bothUntimestamped && draftLooksBlank(ld) && !draftLooksBlank(rd);
+    result[stage] = (remoteIsNewer || localLooksBlankButRemoteHasContent) ? rd : ld;
+  });
+  return result;
+}
 /**
  * Where a student's in-progress (not-yet-submitted) writing lives. Backed by
  * STATE.students[id].draft so it survives page reloads, browser restarts and
@@ -2691,7 +2755,16 @@ function getStageDraft(stage){
   if(!store[stage]) store[stage] = freshStageDraft();
   return store[stage];
 }
-function resetStageDraft(stage){ stageDraftStore()[stage] = freshStageDraft(); }
+function resetStageDraft(stage){
+  // 제출 완료 등으로 draft를 "의도적으로 지금 막 비웠다"는 것도 명백한
+  // 수정이므로, 비어 있는 상태 그대로 updatedAt을 지금 시각으로 찍어 둡니다
+  // — 안 그러면 이 빈 draft가 mergeStageDrafts에서 "시각 기록 없는 빈 draft"로
+  // 보여 낡은(그러나 내용이 남아 있는) 원격 draft에 오히려 되살아날 수
+  // 있습니다.
+  var fresh = freshStageDraft();
+  fresh.updatedAt = nowISO();
+  stageDraftStore()[stage] = fresh;
+}
 function currentTeacherName(){ return VIEW.teacherName || '교사'; }
 
 /**
@@ -4214,7 +4287,9 @@ function insertOutlineMarker(stage, marker){
   var newPos = start + insertText.length;
   ta.setSelectionRange(newPos, newPos);
   ta.focus();
-  getStageDraft(stage).mainText = newValue;
+  var outlineDraft = getStageDraft(stage);
+  outlineDraft.mainText = newValue;
+  outlineDraft.updatedAt = nowISO();
   saveState();
   markAutosaved(stage);
 }
@@ -4290,26 +4365,34 @@ function bindGlobalHandlers(app){
       // it lets the "통계지도/표 포함 여부" notice update immediately.
       var stageSel = el.getAttribute('data-stage');
       var idxSel = parseInt(el.getAttribute('data-item'),10);
-      getStageDraft(stageSel).items[idxSel].itemType = el.value;
+      var draftSel = getStageDraft(stageSel);
+      draftSel.items[idxSel].itemType = el.value;
+      draftSel.updatedAt = nowISO();
       saveState();
       render();
     } else if(el.matches('[data-main-input]')){
       var stage = el.getAttribute('data-main-input');
-      getStageDraft(stage).mainText = el.value;
+      var draftMain = getStageDraft(stage);
+      draftMain.mainText = el.value;
+      draftMain.updatedAt = nowISO();
       saveState();
       markAutosaved(stage);
     } else if(el.matches('[data-item-field]')){
       var stage2 = el.getAttribute('data-stage');
       var idx = parseInt(el.getAttribute('data-item'),10);
       var field = el.getAttribute('data-item-field');
-      getStageDraft(stage2).items[idx][field] = el.value;
+      var draftItemF = getStageDraft(stage2);
+      draftItemF.items[idx][field] = el.value;
+      draftItemF.updatedAt = nowISO();
       saveState();
       markAutosaved(stage2);
     } else if(el.matches('[data-tool-field]')){
       var stageT = el.getAttribute('data-stage');
       var idxT = parseInt(el.getAttribute('data-tool'),10);
       var fieldT = el.getAttribute('data-tool-field');
-      getStageDraft(stageT).tools[idxT][fieldT] = el.value;
+      var draftToolF = getStageDraft(stageT);
+      draftToolF.tools[idxT][fieldT] = el.value;
+      draftToolF.updatedAt = nowISO();
       saveState();
       markAutosaved(stageT);
     } else if(el.matches('[data-bind="roster"]')){
@@ -4439,6 +4522,7 @@ function handleItemFiles(inputEl, stage, idx){
   })).then(function(results){
     var draft = getStageDraft(stage);
     draft.items[idx].files = draft.items[idx].files.concat(results);
+    draft.updatedAt = nowISO();
     inputEl.value = '';
     saveState(true).then(render);
     // 파일 내용(dataUrl)은 이 기기의 로컬 저장소에는 그대로 두고(바로
@@ -4514,7 +4598,9 @@ function handleAction(action, el){
       DRAFTS.summaryOverrides = {}; VIEW.screen='teacherSummary'; render(); break;
     case 'add-item': {
       var stage = el.getAttribute('data-stage');
-      getStageDraft(stage).items.push({title:'',description:'',files:[],itemType:''});
+      var draftAdd = getStageDraft(stage);
+      draftAdd.items.push({title:'',description:'',files:[],itemType:''});
+      draftAdd.updatedAt = nowISO();
       saveState(); render(); break;
     }
     case 'remove-item': {
@@ -4522,16 +4608,21 @@ function handleAction(action, el){
       var draft = getStageDraft(stage2);
       draft.items.splice(idx,1);
       if(!draft.items.length) draft.items.push({title:'',description:'',files:[],itemType:''});
+      draft.updatedAt = nowISO();
       saveState(); render(); break;
     }
     case 'remove-draft-file': {
       var stage3 = el.getAttribute('data-stage'), idx2 = parseInt(el.getAttribute('data-item'),10), fi = parseInt(el.getAttribute('data-file'),10);
-      getStageDraft(stage3).items[idx2].files.splice(fi,1);
+      var draftRmFile = getStageDraft(stage3);
+      draftRmFile.items[idx2].files.splice(fi,1);
+      draftRmFile.updatedAt = nowISO();
       saveState(); render(); break;
     }
     case 'add-tool': {
       var stageT = el.getAttribute('data-stage');
-      getStageDraft(stageT).tools.push({name:'',reference:''});
+      var draftAddTool = getStageDraft(stageT);
+      draftAddTool.tools.push({name:'',reference:''});
+      draftAddTool.updatedAt = nowISO();
       saveState(); render(); break;
     }
     case 'remove-tool': {
@@ -4539,6 +4630,7 @@ function handleAction(action, el){
       var draftT = getStageDraft(stageT2);
       draftT.tools.splice(tIdx,1);
       if(!draftT.tools.length) draftT.tools.push({name:'',reference:''});
+      draftT.updatedAt = nowISO();
       saveState(); render(); break;
     }
     case 'reset-student-password': doResetStudentPassword(el.getAttribute('data-id')); break;
@@ -5066,6 +5158,7 @@ function doStartEditSubmission(stage, entryId){
     }) : [{title:'',description:'',files:[],itemType:''}];
   draft.tools = (entry.tools && entry.tools.length) ? JSON.parse(JSON.stringify(entry.tools)) : [{name:'',reference:''}];
   draft.editingEntryId = entryId;
+  draft.updatedAt = nowISO();
   saveState();
   render();
   setTimeout(function(){
