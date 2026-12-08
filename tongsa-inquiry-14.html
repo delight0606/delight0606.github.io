@@ -1110,7 +1110,7 @@ function closeCelebration(){
 // 돌아갑니다. 화면 맨 아래(처음 화면)에 작게 표시되니, "분명히 새 파일을
 // 올렸는데 왜 안 고쳐졌지?" 싶을 때 이 문구를 알려주시면 실제로 새 코드가
 // 적용된 상태인지 바로 확인할 수 있습니다.
-var APP_BUILD_VERSION = '2026-12-08-student-write-fingerprint-blindspot-fix';
+var APP_BUILD_VERSION = '2026-12-08-accesslog-no-cap-and-restore-wording';
 
 /* ============================== IndexedDB ============================== */
 var DB_NAME = 'inquiry_tracker_db_v1';
@@ -1919,8 +1919,10 @@ function pushStudentRecordSafely(id, attemptsLeft){
       // accessLog(교사가 보는 "비정상 접속 확인"용 로그인 기록)도 지금까지
       // 똑같이 통째로 덮어써졌습니다 — 로그 기록이 조용히 빠지면, 교사가
       // 이상 접속을 확인하려 할 때 정작 필요한 기록이 없을 수 있습니다.
-      // ts+ip로 중복을 제거하며 합친 뒤 최신순으로 최대 50개만 남깁니다
-      // (recordAccessLog와 동일한 보관 개수).
+      // ts+ip로 중복을 제거하며 합칩니다. (★ 2026-12-08: 예전에는 여기서도
+      // 최신 50개만 남기고 잘라냈는데, "접속 기록은 절대 삭제되지 않아야
+      // 한다"는 요구사항에 맞춰 그 제한을 없앴습니다 — recordAccessLog 쪽
+      // 설명 참고. 그래서 이제 개수 제한 없이 전부 보관합니다.)
       if(remote.value.accessLog && remote.value.accessLog.length){
         var seenLogKeys = {};
         var combinedLog = (local.accessLog||[]).concat(remote.value.accessLog).filter(function(e){
@@ -1931,7 +1933,7 @@ function pushStudentRecordSafely(id, attemptsLeft){
           return true;
         });
         combinedLog.sort(function(a,b){ return new Date(b.ts).getTime() - new Date(a.ts).getTime(); });
-        local.accessLog = combinedLog.slice(0,50);
+        local.accessLog = combinedLog;
       }
     }
     local.updatedAt = nowISO();
@@ -5278,7 +5280,13 @@ function recordAccessLog(student){
   if(!student.accessLog) student.accessLog = [];
   var entry = { ts: nowISO(), ip: '확인 중…' };
   student.accessLog.unshift(entry);
-  if(student.accessLog.length > 50) student.accessLog.length = 50;
+  // ★ 2026-12-08 변경: 과거에는 최근 50개만 남기고 그 이전 접속 기록을
+  // 잘라냈습니다(앱이 무거워지지 않도록 하기 위한 제한이었음). 그런데
+  // "접속 기록은 절대 삭제되면 안 된다"는 요구사항과 정면으로 어긋나는
+  // 지점이었습니다 — 한 학기 동안 매일 로그인만 해도 50회를 쉽게 넘깁니다.
+  // 그래서 이 제한을 완전히 없앴습니다. 접속 기록 한 건은 용량이 아주
+  // 작아서(시각+IP 문자열), 1년 내내 매일 여러 번 접속해도 전체 용량에
+  // 미치는 영향은 미미합니다.
   saveState(true, {type:'student', id: student.studentId});
   fetchClientIp().then(function(ip){
     entry.ip = ip || 'IP 확인 불가';
@@ -6131,10 +6139,10 @@ function doRestorePartialBackup(file, ids){
     var listText = found.map(function(id){ return id+'('+parsed.students[id].name+')'; }).join(', ');
     var confirmRestore = window.confirm(
       '⚠ 선택한 학생만 복원\n\n' +
-      '다음 학생의 기록을 이 백업 파일 시점의 내용으로 되돌립니다(지금 이 학번들의 현재 기록은 사라지고 백업 당시 기록으로 바뀝니다):\n\n' +
+      '다음 학생에게 이 백업 파일 시점의 기록을 합쳐 넣습니다:\n\n' +
       listText + '\n\n' +
       (notFound.length ? ('(이 백업 파일에 없던 학번은 건너뜁니다: '+notFound.join(', ')+')\n\n') : '') +
-      '다른 학생들의 최근 기록은 전혀 건드리지 않습니다. 계속할까요?'
+      '백업 파일에 없는, 백업 이후 학생이 추가로 작성한 내용(새 제출·접속 기록 등)은 지워지지 않고 그대로 남습니다 — 이 복원은 되돌리기가 아니라 "백업 시점 내용 되살리기"에 가깝습니다. 다른 학생들의 기록은 전혀 건드리지 않습니다. 계속할까요?'
     );
     if(!confirmRestore) return;
     found.forEach(function(id){ STATE.students[id] = parsed.students[id]; CLOUD_DIRTY_IDS[id] = true; });
