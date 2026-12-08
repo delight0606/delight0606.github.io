@@ -1110,7 +1110,7 @@ function closeCelebration(){
 // 돌아갑니다. 화면 맨 아래(처음 화면)에 작게 표시되니, "분명히 새 파일을
 // 올렸는데 왜 안 고쳐졌지?" 싶을 때 이 문구를 알려주시면 실제로 새 코드가
 // 적용된 상태인지 바로 확인할 수 있습니다.
-var APP_BUILD_VERSION = '2026-12-08-meta-scalar-field-dirty-tracking-passcode-fix';
+var APP_BUILD_VERSION = '2026-12-08-diagnostic-debug-log';
 
 /* ============================== IndexedDB ============================== */
 var DB_NAME = 'inquiry_tracker_db_v1';
@@ -1228,6 +1228,30 @@ var CLOUD_DB_URL = 'https://tongsa-inquiry-2026-default-rtdb.firebaseio.com';
 var CLOUD_CLASS_CODE = 'esj1SJAYqyOztf6HwQSMwWr';
 var CLOUD_BASE = CLOUD_DB_URL + '/classes/' + CLOUD_CLASS_CODE;
 var CLOUD_ENABLED = !!(CLOUD_DB_URL && CLOUD_CLASS_CODE);
+// 이 브라우저 탭이 켜져 있는 동안만 유지되는 임시 식별자입니다 — 특정
+// 개인을 가리키는 값이 아니라, 아래 debugLog에서 "같은 기기/탭에서 일어난
+// 여러 동작을 나중에 하나로 묶어보기" 위한 용도일 뿐입니다.
+var DEVICE_SESSION_ID = uid();
+/**
+ * 교사·학생 화면에는 전혀 보이지 않는, 나중에 "왜 이런 일이 일어났는지"를
+ * 코드 추론이나 재현 테스트 없이 바로 확인하기 위한 아주 가벼운 운영
+ * 로그입니다. 접속 기록(accessLog — 학생에게 실제로 보이는, 절대 지우면 안
+ * 되는 기록)과는 완전히 다른 목적이라, 용량도 작고(이벤트 한 건이 몇백
+ * 바이트 수준) 나중에 너무 쌓이면 지우거나 내보내도 문제없는 데이터입니다.
+ * 각 이벤트를 고유 id 경로에 PUT으로 따로 저장하므로(공유 배열을 받아와
+ * 합치는 방식이 아님), 여러 기기가 동시에 기록해도 서로 덮어쓸 걱정이
+ * 전혀 없습니다 — 이 로그 자체가 이번에 고친 것과 같은 종류의 동시쓰기
+ * 경합을 새로 만들지 않도록 하기 위한 설계입니다. 실패해도 조용히
+ * 무시하고, 절대 화면에 보이거나 원래 동작을 막지 않습니다.
+ */
+function logDebugEvent(type, data){
+  if(!CLOUD_ENABLED) return;
+  try{
+    var entry = {ts: nowISO(), session: DEVICE_SESSION_ID, type: type, role: (typeof VIEW!=='undefined' && VIEW.role) || null};
+    if(data){ for(var k in data){ if(Object.prototype.hasOwnProperty.call(data, k)) entry[k] = data[k]; } }
+    cloudFetchJSON(CLOUD_BASE + '/debugLog/' + uid() + '.json', {method:'PUT', headers:{'Content-Type':'application/json'}, body: JSON.stringify(entry)}, 5000).catch(function(){});
+  }catch(e){}
+}
 var CLOUD_SYNC = { lastOkAt: null, lastError: null, syncing: false };
 var CLOUD_PUSH_TIMER = null;
 var CLOUD_PENDING = { meta: false, deadlines: false, announcements: false, emailNotify: false, ids: {}, full: false };
@@ -1721,12 +1745,15 @@ function scheduleMetaVerify(expectedDeletedIds, expectedTeachers, attemptsLeft){
       var lost = (expectedDeletedIds||[]).some(function(id){ return ids.indexOf(id)===-1; }) ||
         (expectedTeachers||[]).some(function(t){ return teachers.indexOf(t)===-1; });
       if(lost && attemptsLeft > 0){
+        logDebugEvent('metaVerifyMismatchRetry', {expectedDeletedIds: expectedDeletedIds, expectedTeachers: expectedTeachers, attemptsLeft: attemptsLeft});
         buildSafeMetaForPush().then(function(freshSafeMeta){
           STATE.meta = freshSafeMeta;
           return cloudPush({meta: freshSafeMeta}).then(function(ok){
             if(ok) scheduleMetaVerify(freshSafeMeta.deletedStudentIds, freshSafeMeta.teachers, attemptsLeft - 1);
           });
         });
+      } else if(lost){
+        logDebugEvent('metaVerifyGaveUp', {expectedDeletedIds: expectedDeletedIds, expectedTeachers: expectedTeachers});
       }
     }).catch(function(){});
   }, 900);
@@ -2079,7 +2106,16 @@ function verifyStudentWriteLanded(id, path, intendedPayload, attemptsLeft){
       scheduleDelayedWriteRecheck(id, intendedPayload);
       return true;
     }
+    // 방금 쓴 내용이 곧바로 다시 읽어보니 이미 달라져 있다는 뜻 — 거의
+    // 동시에 다른 탭/기기가 이 학생 레코드를 덮어썼다는 신호입니다. 지금은
+    // 재시도로 자동 복구되지만, 이런 일이 "얼마나 자주, 어느 학번에서"
+    // 일어나는지는 나중에 비슷한 사고를 조사할 때 중요한 단서이므로 남겨
+    // 둡니다.
+    logDebugEvent('studentWriteMismatchRetry', {studentId:id, attemptsLeft: attemptsLeft});
     if(attemptsLeft > 1) return pushStudentRecordSafely(id, attemptsLeft - 1);
+    // 재시도 예산을 다 썼는데도 끝내 확인하지 못한 경우 — 실제로 이 학생의
+    // 일부 기록이 유실됐을 수 있는, 가장 눈여겨봐야 할 신호입니다.
+    logDebugEvent('studentWriteGaveUp', {studentId:id});
     return false;
   }).catch(function(){
     // 확인용 재조회 자체가 실패한 것뿐이라 쓰기는 이미 성공했을 가능성이
@@ -2101,6 +2137,7 @@ function scheduleDelayedWriteRecheck(id, intendedPayload){
         // 한 번 더 올립니다(그 사이 이 학생 화면을 벗어났다면
         // STATE.students[id]가 없을 수 있어 pushStudentRecordSafely 맨
         // 앞의 체크가 그 경우를 안전하게 건너뜁니다).
+        logDebugEvent('studentWriteDelayedMismatchRetry', {studentId:id});
         pushStudentRecordSafely(id);
       }
     }).catch(function(){});
@@ -2277,7 +2314,19 @@ function flushCloudPush(){
     pending.meta ? buildSafeMetaForPush() : Promise.resolve(null),
     pending.announcements ? buildSafeAnnouncementsForPush() : Promise.resolve(null)
   ]).then(function(safe){
-    if(pending.meta){ STATE.meta = safe[0]; patch.meta = STATE.meta; }
+    if(pending.meta){
+      STATE.meta = safe[0]; patch.meta = STATE.meta;
+      // 이번 meta push에서 실제로 "이 기기가 의도적으로 바꿨다"고 표시된
+      // 필드가 무엇이었는지(scalarFieldsSentFromLocal), 서버에 최종 반영될
+      // deletedStudentIds/teachers 전체 목록이 무엇인지 남겨 둡니다 — 나중에
+      // "비밀번호/학교 이름이 왜 이렇게 됐는지" 조사할 때, 이 기록만 보면
+      // 어느 기기의 어떤 의도적 변경이 반영된 결과인지 바로 알 수 있습니다.
+      logDebugEvent('metaPushAttempt', {
+        scalarFieldsSentFromLocal: META_SCALAR_FIELDS.filter(function(f){ return META_SCALAR_DIRTY[f]; }),
+        deletedStudentIds: safe[0].deletedStudentIds,
+        teachers: safe[0].teachers
+      });
+    }
     if(pending.deadlines){ patch.deadlines = STATE.deadlines; }
     if(pending.announcements){ STATE.announcements = safe[1]; patch.announcements = STATE.announcements; }
     if(pending.emailNotify){ patch.emailNotify = STATE.emailNotify; }
@@ -5223,6 +5272,7 @@ function handleForm(kind, form){
       if(passcode){ STATE.meta.teacherPasscode = passcode; dirtyFields.push('teacherPasscode'); }
       else if(isFirstTime){ toast('비밀번호를 설정하세요.'); return; }
       markMetaScalarDirty(dirtyFields);
+      logDebugEvent('teacherSetupSave', {isFirstTime: isFirstTime, fields: dirtyFields});
       VIEW.teacherAuthed = true; VIEW.role='teacher'; VIEW.screen='teacherDashboard';
       saveState(true, {type:'meta'}).then(function(){ render(); toast('저장되었습니다.'); });
     });
@@ -5851,6 +5901,7 @@ function hardDeleteStudent(studentId, silent){
   if(!student) return;
   var studentName = student.name;
   var trashedBy = student.deletedBy || null; // 원래 휴지통으로 옮긴 사람(자동 삭제라면 "실행한 사람"이 따로 없으므로 참고용)
+  logDebugEvent('hardDeleteStudent', {studentId: studentId, silent: !!silent, performedBy: silent ? null : currentTeacherName()});
   sendDeleteNotificationEmail(studentId, studentName, silent ? '완전삭제(보관기간 7일 경과로 자동삭제)' : '완전삭제', {
     performedBy: silent ? ('자동 삭제'+(trashedBy?(' · 휴지통으로 옮긴 사람: '+trashedBy):'')) : currentTeacherName(),
     note: silent ? '교사가 직접 누른 것이 아니라, 휴지통 보관기간('+TRASH_RETENTION_DAYS+'일)이 지나 자동으로 삭제되었습니다.' : ''
@@ -5906,6 +5957,7 @@ function reviveFromTombstone(id){
     // 이 학번까지 도로 끼어들지 않도록 표시해 둡니다 — META_TOMBSTONE_REVIVALS
     // 정의부 주석 참고.
     META_TOMBSTONE_REVIVALS[id] = true;
+    logDebugEvent('reviveFromTombstone', {studentId: id});
     scheduleCloudPush({type:'meta'});
   }
 }
@@ -5956,6 +6008,7 @@ function doForgotTeacherPasscode(){
     '정말 초기화할까요?'
   );
   if(!confirmReset) return;
+  logDebugEvent('forgotTeacherPasscodeReset', {});
   STATE.meta.teacherPasscode = null;
   // 이 화면(잠긴 교사 인증 화면)은 pullFromCloudWithRetry를 거치지 않으므로
   // 이 기기의 schoolName/region 등 다른 스칼라 필드 캐시가 오래됐을 수
@@ -6197,6 +6250,7 @@ function doRestorePartialBackup(file, ids){
       '백업 파일에 없는, 백업 이후 학생이 추가로 작성한 내용(새 제출·접속 기록 등)은 지워지지 않고 그대로 남습니다 — 이 복원은 되돌리기가 아니라 "백업 시점 내용 되살리기"에 가깝습니다. 다른 학생들의 기록은 전혀 건드리지 않습니다. 계속할까요?'
     );
     if(!confirmRestore) return;
+    logDebugEvent('partialRestoreBackup', {studentIds: found, notFound: notFound});
     found.forEach(function(id){ STATE.students[id] = parsed.students[id]; CLOUD_DIRTY_IDS[id] = true; });
     var hadTombstone = STATE.meta.deletedStudentIds && found.some(function(id){ return STATE.meta.deletedStudentIds.indexOf(id)!==-1; });
     if(STATE.meta.deletedStudentIds){
