@@ -1110,7 +1110,7 @@ function closeCelebration(){
 // 돌아갑니다. 화면 맨 아래(처음 화면)에 작게 표시되니, "분명히 새 파일을
 // 올렸는데 왜 안 고쳐졌지?" 싶을 때 이 문구를 알려주시면 실제로 새 코드가
 // 적용된 상태인지 바로 확인할 수 있습니다.
-var APP_BUILD_VERSION = '2026-12-04-meta-announcements-merge-protection';
+var APP_BUILD_VERSION = '2026-12-08-student-write-fingerprint-blindspot-fix';
 
 /* ============================== IndexedDB ============================== */
 var DB_NAME = 'inquiry_tracker_db_v1';
@@ -1971,8 +1971,60 @@ function timelineFingerprint(timeline){
 // 시각)도 같은 식으로 "방금 보낸 그대로 남아있는지" 확인 대상에 넣습니다.
 // 비밀번호도 timeline과 똑같이 "merge 시점엔 최신으로 반영했지만, 바로 그
 // 직후 다른 쪽의 조건 없는 쓰기에 덮어써질 수 있는" 지점이기 때문입니다.
+//
+// ★ 2026-12-08 추가 ★ — stageStatus/draft/presentationEligible/celebratedIds/
+// seenAnnouncementIds/accessLog도 똑같이 "같은 쪽이 보냈다면 당연히 같아야
+// 할" 지점인데, 지금까지는 이 비교에 전혀 포함돼 있지 않았습니다. 그 결과:
+// pushStudentRecordSafely가 이 필드들을 merge까지는 제대로 해서 보내더라도,
+// 바로 그 직후 다른 탭/기기의 조건 없는 쓰기가 "timeline과 비밀번호는 그대로
+// 둔 채" 이 필드들만 자신의 낡은 값으로 덮어쓰면 — verifyStudentWriteLanded는
+// timeline+비밀번호만 비교하므로 "그대로 잘 남아있다"고 착각하고 재시도를
+// 하지 않았습니다. 실제 사고 패턴(2026-12-04, 90명 가까운 학생이 마감 직전
+// 한꺼번에 접속 — 네트워크가 느려져 받아오기→합치기→쓰기 사이의 틈이 평소
+// 테스트보다 훨씬 크게 벌어지기 쉬운 환경)에서 학생 10219의 접속 기록
+// (accessLog)이 11월분만 남고 최근 기록이 통째로 사라지고, 작성 중이던
+// 내용(draft)도 함께 사라진 것이 바로 이 사각지대 때문으로 보입니다 —
+// merge 자체는 맞게 돌아갔어도, 그 직후의 충돌을 잡아내는 안전망에 이
+// 필드들이 빠져 있었던 것입니다. 이제 이 모든 필드를 비교 대상에 포함시켜,
+// 어느 하나라도 merge 이후 조용히 덮어써졌다면 verifyStudentWriteLanded가
+// 반드시 알아차리고 처음부터(받아오기→합치기→쓰기) 다시 시도하도록 합니다.
+function stageStatusFingerprint(stageStatus){
+  var s = stageStatus || {};
+  return ['stage1','research','final'].map(function(k){ return s[k] || 'locked'; }).join(',');
+}
+// draft는 nested 구조(items/tools 안에 파일 목록 등)라 그 안의 사소한 표현
+// 차이(키 순서, 파일 메타데이터의 미세한 차이 등)까지 전부 비교하면 실제로는
+// 내용이 같은데도 "다르다"고 오판해 불필요한 재시도를 반복할 위험이 있습니다
+// — 그래서 timelineFingerprint와 같은 원칙으로, "내용이 실제로 달라졌다면
+// 반드시 달라지는" 최소한의 지표(단계별 updatedAt·본문·항목 개수)만 뽑아
+// 비교합니다.
+function draftFingerprint(draft){
+  var d = draft || {};
+  return ['stage1','research','final'].map(function(stage){
+    var st = d[stage] || {};
+    return stage+':'+(st.updatedAt||'')+':'+(st.mainText||'').length+':'+((st.items||[]).length)+':'+((st.tools||[]).length);
+  }).join('|');
+}
+// celebratedIds/seenAnnouncementIds는 순서가 중요하지 않은 집합이므로 정렬
+// 후 비교합니다(merge 결과의 배열 순서가 매번 보장되지 않아도 같은 집합이면
+// 같다고 인식해야 불필요한 재시도가 안 생깁니다 — timelineFingerprint와
+// 같은 이유).
+function idListFingerprint(ids){
+  return JSON.stringify((ids||[]).slice().sort());
+}
+// accessLog도 merge의 중복 제거 기준(ts+ip)과 똑같은 기준으로, 순서 없는
+// 집합으로 비교합니다.
+function accessLogFingerprint(log){
+  return JSON.stringify((log||[]).map(function(e){ return e ? (e.ts+'|'+e.ip) : ''; }).sort());
+}
 function studentWriteFingerprint(payload){
-  return timelineFingerprint(payload.timeline) + '|' + (payload.passwordHash||'') + '|' + (payload.passwordSalt||'') + '|' + (payload.passwordUpdatedAt||'');
+  return timelineFingerprint(payload.timeline) + '|' + (payload.passwordHash||'') + '|' + (payload.passwordSalt||'') + '|' + (payload.passwordUpdatedAt||'') +
+    '|' + stageStatusFingerprint(payload.stageStatus) +
+    '|' + draftFingerprint(payload.draft) +
+    '|' + (!!payload.presentationEligible) +
+    '|' + idListFingerprint(payload.celebratedIds) +
+    '|' + idListFingerprint(payload.seenAnnouncementIds) +
+    '|' + accessLogFingerprint(payload.accessLog);
 }
 /**
  * pushStudentRecordSafely가 방금 보낸 내용이 실제로 "그대로" 클라우드에
