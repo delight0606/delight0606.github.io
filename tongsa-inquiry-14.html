@@ -1110,7 +1110,7 @@ function closeCelebration(){
 // 돌아갑니다. 화면 맨 아래(처음 화면)에 작게 표시되니, "분명히 새 파일을
 // 올렸는데 왜 안 고쳐졌지?" 싶을 때 이 문구를 알려주시면 실제로 새 코드가
 // 적용된 상태인지 바로 확인할 수 있습니다.
-var APP_BUILD_VERSION = '2026-12-08-accesslog-no-cap-and-restore-wording';
+var APP_BUILD_VERSION = '2026-12-08-meta-scalar-field-dirty-tracking-passcode-fix';
 
 /* ============================== IndexedDB ============================== */
 var DB_NAME = 'inquiry_tracker_db_v1';
@@ -1608,6 +1608,33 @@ function unionIds(a, b){
 // 표시해 두고(영구 저장 없이, 이 기기의 메모리에만) buildSafeMetaForPush가
 // 합집합 이후 다시 걸러냅니다.
 var META_TOMBSTONE_REVIVALS = {};
+// ★ 2026-12-08 교사 비밀번호 되돌림 사고의 원인 및 수정 ★ —
+// region/schoolName/subjectName/className/teacherPasscode는 "값 하나만
+// 존재해야 하는" meta의 스칼라 필드입니다. buildSafeMetaForPush는 원래 이
+// 필드들을 "meta.updatedAt이 더 최근인 쪽 전체"를 기준으로 골랐는데,
+// touchMeta()(= meta.updatedAt을 지금 시각으로 찍는 함수)가 saveState()
+// 안에서 "이 기기에서 무엇을 저장하든" 무조건 호출되고 있었습니다 — 즉
+// meta와 전혀 무관한 학생 글쓰기/교사 피드백 저장 때도 이 기기의
+// meta.updatedAt은 계속 "지금"으로 갱신됩니다. 그 결과 이 기기가 실제로는
+// 학교 이름이나 교사 비밀번호를 전혀 바꾸지 않았는데도, 나중에(완전삭제,
+// 학번 되살리기, 부분 복원 등 meta를 한 번이라도 건드리는 다른 동작으로)
+// meta를 전송하게 되면 거의 항상 "내 쪽이 더 최신"으로 판정되어, 이
+// 기기에 남아있던 오래된 캐시 값(예: 다른 선생님이 최근에 이미 바꾼
+// 학급 비밀번호를 받아오기 전의 옛 비밀번호)이 서버의 실제 최신 값을
+// 그대로 덮어써 버렸습니다 — "분명히 바뀐 적 없는 비밀번호인데 어느 날
+// 갑자기 로그인이 안 된다"는 정확히 그 증상의 원인입니다.
+//
+// 수정: 이 스칼라 필드들은 더 이상 updatedAt 비교로 승자를 정하지 않고,
+// "이 기기가 방금 그 필드를 실제로 의도적으로 바꿨는지"를 아래
+// markMetaScalarDirty()로 명시적으로 표시한 경우에만 로컬 값을 채택합니다.
+// 표시되지 않은 필드는 항상 서버(원격)의 현재 값을 그대로 유지합니다 —
+// 즉 "진짜로 의도한 수정"만 반영되고, 무관한 저장으로 인한 캐시 재전송은
+// 더 이상 다른 필드를 덮어쓸 수 없습니다.
+var META_SCALAR_FIELDS = ['region','schoolName','subjectName','className','teacherPasscode'];
+var META_SCALAR_DIRTY = {};
+function markMetaScalarDirty(fields){
+  (fields||[]).forEach(function(f){ META_SCALAR_DIRTY[f] = true; });
+}
 /**
  * meta를 내보내기 직전에 서버의 현재 meta를 한 번 더 받아와 안전하게 합칩니다.
  * 지금까지는 그냥 "이 기기가 아는 STATE.meta"를 통째로 PATCH에 실어 보냈는데,
@@ -1623,18 +1650,25 @@ var META_TOMBSTONE_REVIVALS = {};
  * 그래서: deletedStudentIds/teachers처럼 "한쪽이라도 추가했으면 계속
  * 남아있어야 하는" 목록은 합집합으로 합치고(단, 이번에 명시적으로 되살리는
  * 중인 학번은 META_TOMBSTONE_REVIVALS로 제외), 학교/과목/학급 이름이나 교사
- * 비밀번호처럼 "값 하나"인 나머지 설정은 meta.updatedAt이 더 최근인 쪽을
- * 그대로 채택합니다. 받아오기 자체가 실패하면(네트워크 등) 안전하게 "이
- * 기기가 아는 값 그대로 보낸다"는 예전 동작으로 되돌아갑니다 — 실패해도
- * 기존 재시도 체계가 있으므로 완전히 막히지는 않습니다.
+ * 비밀번호처럼 "값 하나"인 나머지 설정은 항상 서버의 현재 값을 기본으로 삼되,
+ * 이 기기가 markMetaScalarDirty로 "방금 의도적으로 바꿨다"고 표시해 둔
+ * 필드만 로컬 값으로 덮어씁니다(바로 위 설명 참고). 받아오기 자체가
+ * 실패하면(네트워크 등) 안전하게 "이 기기가 아는 값 그대로 보낸다"는 예전
+ * 동작으로 되돌아갑니다 — 실패해도 기존 재시도 체계가 있으므로 완전히
+ * 막히지는 않습니다.
  */
 function buildSafeMetaForPush(){
   if(!CLOUD_ENABLED) return Promise.resolve(STATE.meta);
   return cloudFetchJSON(CLOUD_BASE + '/meta.json', {method:'GET'}, 5000).then(function(remoteMeta){
     if(!remoteMeta || typeof remoteMeta !== 'object') return STATE.meta;
-    var localUpdated = STATE.meta.updatedAt ? new Date(STATE.meta.updatedAt).getTime() : 0;
-    var remoteUpdated = remoteMeta.updatedAt ? new Date(remoteMeta.updatedAt).getTime() : 0;
-    var base = JSON.parse(JSON.stringify((remoteUpdated > localUpdated) ? remoteMeta : STATE.meta));
+    var base = JSON.parse(JSON.stringify(remoteMeta));
+    META_SCALAR_FIELDS.forEach(function(f){
+      if(META_SCALAR_DIRTY[f]) base[f] = STATE.meta[f];
+    });
+    // updatedAt 자체는 단순히 "이 push가 일어난 시각" 표식으로, 로컬 값을
+    // 그대로 씁니다 — 어느 쪽이 승자인지 더 이상 이 값으로 가르지 않으므로
+    // 안전합니다.
+    base.updatedAt = STATE.meta.updatedAt || nowISO();
     base.deletedStudentIds = unionIds(STATE.meta.deletedStudentIds, remoteMeta.deletedStudentIds).filter(function(id){
       return !META_TOMBSTONE_REVIVALS[id];
     });
@@ -2277,6 +2311,12 @@ function flushCloudPush(){
       else scheduleCloudPush({type:'students', ids:[id]});
     });
     if(metaOk){
+      // 이번 push에 실려 나간 스칼라 필드 값들이 서버에 안전하게 반영됐으니,
+      // "이 기기가 이 필드를 의도적으로 바꾼 상태"라는 표시를 해제합니다 —
+      // 계속 켜 두면, 이후 이 필드와 무관한 다른 meta 전송(완전삭제, 학번
+      // 되살리기 등) 때도 이 기기의 (이제는 그냥 평범한 캐시일 뿐인) 값을
+      // 계속 되풀이해서 덮어쓰려 들게 됩니다.
+      if(pending.meta) META_SCALAR_DIRTY = {};
       if(pending.meta) CLOUD_META_DIRTY = false;
       if(pending.deadlines) CLOUD_DEADLINES_DIRTY = false;
       if(pending.announcements) CLOUD_ANNOUNCEMENTS_DIRTY = false;
@@ -5175,8 +5215,14 @@ function handleForm(kind, form){
       STATE.meta.schoolName = schoolName;
       STATE.meta.subjectName = subjectName;
       STATE.meta.className = className;
-      if(passcode) STATE.meta.teacherPasscode = passcode;
+      // 방금 이 화면에서 실제로 입력/제출한 필드만 "의도적으로 바꿨다"고
+      // 표시합니다 — buildSafeMetaForPush가 이 표시 없는 필드는 서버의
+      // 현재 값을 그대로 지키도록(이 기기의 오래된 캐시로 덮어쓰지 않도록)
+      // 하기 위해서입니다. 바로 위 markMetaScalarDirty 정의부 주석 참고.
+      var dirtyFields = ['region','schoolName','subjectName','className'];
+      if(passcode){ STATE.meta.teacherPasscode = passcode; dirtyFields.push('teacherPasscode'); }
       else if(isFirstTime){ toast('비밀번호를 설정하세요.'); return; }
+      markMetaScalarDirty(dirtyFields);
       VIEW.teacherAuthed = true; VIEW.role='teacher'; VIEW.screen='teacherDashboard';
       saveState(true, {type:'meta'}).then(function(){ render(); toast('저장되었습니다.'); });
     });
@@ -5911,6 +5957,12 @@ function doForgotTeacherPasscode(){
   );
   if(!confirmReset) return;
   STATE.meta.teacherPasscode = null;
+  // 이 화면(잠긴 교사 인증 화면)은 pullFromCloudWithRetry를 거치지 않으므로
+  // 이 기기의 schoolName/region 등 다른 스칼라 필드 캐시가 오래됐을 수
+  // 있습니다 — markMetaScalarDirty로 "teacherPasscode만" 의도적으로 바꿨다고
+  // 표시해서, buildSafeMetaForPush가 나머지 필드는 서버의 현재 값을 그대로
+  // 지키게 합니다(위 markMetaScalarDirty 정의부 주석 참고).
+  markMetaScalarDirty(['teacherPasscode']);
   DRAFTS.passcodeAttempt = ''; DRAFTS.teacherNameAttempt = '';
   saveState(true, {type:'meta'}).then(function(){
     VIEW.screen = 'teacherSetup';
