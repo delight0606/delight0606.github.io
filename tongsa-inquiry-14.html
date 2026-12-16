@@ -1110,7 +1110,7 @@ function closeCelebration(){
 // 돌아갑니다. 화면 맨 아래(처음 화면)에 작게 표시되니, "분명히 새 파일을
 // 올렸는데 왜 안 고쳐졌지?" 싶을 때 이 문구를 알려주시면 실제로 새 코드가
 // 적용된 상태인지 바로 확인할 수 있습니다.
-var APP_BUILD_VERSION = '2026-12-08-diagnostic-debug-log';
+var APP_BUILD_VERSION = '2026-12-11-per-teacher-login-accounts';
 
 /* ============================== IndexedDB ============================== */
 var DB_NAME = 'inquiry_tracker_db_v1';
@@ -1659,6 +1659,22 @@ var META_SCALAR_DIRTY = {};
 function markMetaScalarDirty(fields){
   (fields||[]).forEach(function(f){ META_SCALAR_DIRTY[f] = true; });
 }
+// ★ 2026-12-11 "교사 한 명이 비밀번호를 재설정하면 다른 교사도 전부 다시
+// 로그인해야 하는" 문제의 해결 ★ — teacherPasscode는 여전히 "값 하나"인
+// 스칼라 필드(위 markMetaScalarDirty로 보호)지만, 이제 그 값은 평소 로그인에
+// 쓰이지 않고 "학급 참가 코드"(새 교사 등록·개인 비밀번호 재설정 때만 필요)
+// 역할만 합니다. 평소 로그인은 STATE.meta.teacherAccounts(교사 이름별 자기만의
+// passwordHash/passwordSalt)만 봅니다. 이 teacherAccounts는 "이름별로 서로
+// 다른 값들의 모음"이라 teachers 배열처럼 단순 합집합으로 합칠 수 없습니다 —
+// 합집합(또는 통째 덮어쓰기)으로 합치면, 이 기기가 전혀 건드린 적 없는 다른
+// 교사의 계정 항목까지 이 기기의 (어쩌면 오래된) 로컬 캐시로 따라 들어올 수
+// 있기 때문입니다. 그래서 META_SCALAR_DIRTY와 똑같은 원칙을 "이름 단위"로
+// 적용합니다: 이 기기가 markTeacherAccountDirty(이름)로 "방금 이 교사 계정을
+// 실제로 만들었거나 재설정했다"고 표시한 이름만 로컬 값을 채택하고, 나머지
+// 모든 교사의 계정은 항상 서버의 현재 값을 그대로 둡니다(buildSafeMetaForPush
+// 참고).
+var TEACHER_ACCOUNT_DIRTY = {};
+function markTeacherAccountDirty(name){ if(name) TEACHER_ACCOUNT_DIRTY[name] = true; }
 /**
  * meta를 내보내기 직전에 서버의 현재 meta를 한 번 더 받아와 안전하게 합칩니다.
  * 지금까지는 그냥 "이 기기가 아는 STATE.meta"를 통째로 PATCH에 실어 보냈는데,
@@ -1697,6 +1713,15 @@ function buildSafeMetaForPush(){
       return !META_TOMBSTONE_REVIVALS[id];
     });
     base.teachers = unionIds(STATE.meta.teachers, remoteMeta.teachers);
+    // teacherAccounts: 이름별로 이 기기가 실제로 의도적으로 만들거나 재설정한
+    // 계정만 로컬 값을 채택합니다(바로 위 TEACHER_ACCOUNT_DIRTY 정의부 주석
+    // 참고) — 건드리지 않은 다른 교사의 계정은 항상 서버 값 그대로 둡니다.
+    base.teacherAccounts = base.teacherAccounts || {};
+    Object.keys(TEACHER_ACCOUNT_DIRTY).forEach(function(name){
+      if(TEACHER_ACCOUNT_DIRTY[name] && STATE.meta.teacherAccounts && STATE.meta.teacherAccounts[name]){
+        base.teacherAccounts[name] = STATE.meta.teacherAccounts[name];
+      }
+    });
     return base;
   }).catch(function(){ return STATE.meta; });
 }
@@ -2323,6 +2348,7 @@ function flushCloudPush(){
       // 어느 기기의 어떤 의도적 변경이 반영된 결과인지 바로 알 수 있습니다.
       logDebugEvent('metaPushAttempt', {
         scalarFieldsSentFromLocal: META_SCALAR_FIELDS.filter(function(f){ return META_SCALAR_DIRTY[f]; }),
+        teacherAccountsAssertedFromLocal: Object.keys(TEACHER_ACCOUNT_DIRTY).filter(function(n){ return TEACHER_ACCOUNT_DIRTY[n]; }),
         deletedStudentIds: safe[0].deletedStudentIds,
         teachers: safe[0].teachers
       });
@@ -2366,6 +2392,7 @@ function flushCloudPush(){
       // 되살리기 등) 때도 이 기기의 (이제는 그냥 평범한 캐시일 뿐인) 값을
       // 계속 되풀이해서 덮어쓰려 들게 됩니다.
       if(pending.meta) META_SCALAR_DIRTY = {};
+      if(pending.meta) TEACHER_ACCOUNT_DIRTY = {};
       if(pending.meta) CLOUD_META_DIRTY = false;
       if(pending.deadlines) CLOUD_DEADLINES_DIRTY = false;
       if(pending.announcements) CLOUD_ANNOUNCEMENTS_DIRTY = false;
@@ -2408,7 +2435,7 @@ function applyCloudSnapshot(cloud, lightweight){
   // pushing. Wait for that push to settle before applying anything.
   if(CLOUD_FULL_PUSH_DIRTY) return false;
   var changed = false;
-  var skipMeta = (VIEW.screen === 'teacherSetup') || CLOUD_META_DIRTY; // 학교/학급 정보를 막 수정 중이거나(화면) 아직 전송 중/전송 예정(CLOUD_META_DIRTY)이면 건드리지 않음
+  var skipMeta = (VIEW.screen === 'teacherSetup') || (VIEW.screen === 'teacherJoin') || CLOUD_META_DIRTY; // 학교/학급 정보나 교사 계정을 막 수정 중이거나(화면) 아직 전송 중/전송 예정(CLOUD_META_DIRTY)이면 건드리지 않음
   var skipDeadlines = CLOUD_DEADLINES_DIRTY; // 마감 기한을 막 전송 중/전송 예정이면 건드리지 않음 — meta와 독립적으로 보호
   var skipAnnouncements = CLOUD_ANNOUNCEMENTS_DIRTY; // 안내 메시지를 막 전송 중/전송 예정이면 건드리지 않음 — meta/deadlines와 독립적으로 보호
   var skipEmailNotify = CLOUD_EMAILNOTIFY_DIRTY; // 삭제 알림 이메일 설정을 막 전송 중/전송 예정이면 건드리지 않음 — 역시 독립적으로 보호
@@ -2612,7 +2639,7 @@ function pullFromCloud(lightweight){
       var modalOpen = document.querySelector('.modal-backdrop, .celebrate-backdrop');
       var activeTag = document.activeElement && document.activeElement.tagName;
       var editingField = activeTag==='TEXTAREA' || activeTag==='INPUT' || (document.activeElement && document.activeElement.isContentEditable);
-      var onLoginOrSetupScreen = (VIEW.screen==='studentLogin' || VIEW.screen==='teacherAuth' || VIEW.screen==='teacherSetup');
+      var onLoginOrSetupScreen = (VIEW.screen==='studentLogin' || VIEW.screen==='teacherAuth' || VIEW.screen==='teacherSetup' || VIEW.screen==='teacherJoin');
       if(!modalOpen && !editingField && !onLoginOrSetupScreen) render();
     }
     // 휴지통 보관 기간이 지난 학생을 정리할 기회입니다 — 전체(비경량) 학생
@@ -2728,8 +2755,23 @@ function defaultState(){
       schoolName:'',
       subjectName:'개별 탐구 활동',
       className:'',
-      teacherPasscode:null,
+      teacherPasscode:null, // 2026-12-11부터: "학급 참가 코드"로 쓰임(새 교사 등록·개인
+                            // 비밀번호 재설정 때만 필요) — 더 이상 평소 로그인 비밀번호가
+                            // 아닙니다. teacherAccounts 설명 참고.
       teachers:[],
+      teacherAccounts:{}, // 2026-12-11 추가: 교사별 "자기만의" 로그인 계정 — {이름:
+                          // {passwordHash, passwordSalt, createdAt, updatedAt}}. 예전에는
+                          // 학급 전체가 teacherPasscode 하나만 공유해서, 그중 한 명이라도
+                          // "비밀번호를 잊으셨나요"로 초기화하면 다른 모든 교사가 함께
+                          // 로그아웃되고 새 비밀번호를 다시 알아야 했습니다(실제 사고:
+                          // 2026-12-11, 새로 합류한 교사가 참가 코드를 몰라 반복 초기화하면서
+                          // 다른 선생님들이 계속 잠김). 이제 평소 로그인(교사 이름 + 자기
+                          // 비밀번호)은 이 teacherAccounts만 확인하고 teacherPasscode는 전혀
+                          // 쓰지 않습니다 — 그래서 한 명의 비밀번호 분실/재설정이 다른 교사의
+                          // 로그인에 영향을 주지 않습니다. teacherPasscode(참가 코드)는 "새
+                          // 이름으로 등록"하거나 "내 비밀번호를 재설정"할 때만 본인 확인
+                          // 용도로 쓰이고, 그마저 초기화해도 이미 등록된 교사들의 로그인은
+                          // 전혀 끊기지 않습니다(doResetClassJoinCode 설명 참고).
       deletedStudentIds:[], // 교사가 삭제한 학번 목록(tombstone) — 삭제된 학생이 아직 소식을
                             // 못 받은 다른 기기(예: 그 학생 본인 휴대폰)의 로컬 저장소에 남아
                             // 있다가 클라우드 동기화 때 "되살아나는" 것을 막는 데 쓰입니다.
@@ -2882,6 +2924,7 @@ function persistPendingPush(){
 function migrateState(state){
   var changed = false;
   if(!state.meta.teachers){ state.meta.teachers = []; changed = true; }
+  if(!state.meta.teacherAccounts){ state.meta.teacherAccounts = {}; changed = true; }
   if(!state.meta.deletedStudentIds){ state.meta.deletedStudentIds = []; changed = true; }
   // 방어적 정리: deletedStudentIds에는 "실제 5자리 학번" 형태의 값만 들어가야
   // 합니다. 과거에 입력창(학번 추가/학생 추가 폼)에 학번이 아닌 값(예: 과목명)이
@@ -3166,6 +3209,7 @@ function renderScreen(){
     case 'studentLogin': return screenStudentLogin();
     case 'teacherAuth': return screenTeacherAuth();
     case 'teacherSetup': return screenTeacherSetup();
+    case 'teacherJoin': return screenTeacherJoin();
     case 'studentDashboard': return screenStudentDashboard();
     case 'teacherDashboard': return screenTeacherDashboard();
     case 'teacherSummary': return screenTeacherSummary();
@@ -3397,7 +3441,7 @@ function helpModal(){
       '<h3>이 페이지 사용법</h3>' +
       '<div class="helpbox">' +
       '<p>이 페이지는 서버 없이 동작하는 <b>단일 HTML 파일</b>입니다. ' + (CLOUD_ENABLED ?
-        '이 파일은 클라우드 저장소와 연결되어 있어서, <b>서로 다른 컴퓨터·태블릿에서 이 파일(또는 같은 웹 주소)을 열어도 학생·교사 기록이 자동으로 이어집니다</b>(보통 몇 초~7초 이내 반영, 화면 새로고침이나 "학생 명단" 화면으로 돌아가면 더 빨리 반영돼요). 다만 이건 로그인 기반의 진짜 계정 인증이 아니라 "이 파일 주소를 아는 사람은 접속 가능"한 방식이라, 이 파일 자체와 교사 비밀번호를 신뢰할 수 있는 사람에게만 공유해 주세요.'
+        '이 파일은 클라우드 저장소와 연결되어 있어서, <b>서로 다른 컴퓨터·태블릿에서 이 파일(또는 같은 웹 주소)을 열어도 학생·교사 기록이 자동으로 이어집니다</b>(보통 몇 초~7초 이내 반영, 화면 새로고침이나 "학생 명단" 화면으로 돌아가면 더 빨리 반영돼요). 다만 이건 로그인 기반의 진짜 계정 인증이 아니라 "이 파일 주소를 아는 사람은 접속 가능"한 방식이라, 이 파일 자체를 신뢰할 수 있는 사람에게만 공유해 주세요.'
         : '모든 기록은 지금 이 페이지를 열고 있는 기기의 브라우저 안에만 저장되므로, <b>같은 기기(예: 교실 공용 PC)에서 학생과 교사가 계속 접속해야</b> 기록이 이어집니다. 서로 다른 기기(학생 개인 노트북·태블릿, 집 컴퓨터 등)로 나누어 사용하면 저장 공간이 분리되어 있어 기록이 자동으로 합쳐지지 않으니, 학급 전체가 하나의 기기를 함께 사용하는 방식을 권장합니다.'
       ) + '</p>' +
       '<p>한 학생에게 최대 3명의 교사가 함께 피드백을 남길 수 있습니다. 교사로 입장할 때마다 이름을 입력하면 그 이름이 피드백에 함께 표시되어 누가 남긴 의견인지 구분할 수 있습니다. 학생도 교사의 피드백에 답글을 남길 수 있고, 이 모든 대화는 학생 본인과 참여한 모든 교사가 함께 볼 수 있습니다.</p>' +
@@ -3415,14 +3459,14 @@ function helpModal(){
       '<p>🔒 <b>접속 기록(해킹 방지)</b>: 학생이 학번·비밀번호로 입장할 때마다 접속 시각과 (가능한 경우) IP 주소가 자동으로 기록되어, 교사가 학생 상세 화면 상단의 <b>접속 기록</b> 카드에서 확인할 수 있어요. 이 페이지는 서버 없는 파일이라 IP는 공개 조회 서비스에 문의해 최선을 다해 채우며, 네트워크 상황에 따라 "IP 확인 불가"로 남을 수도 있어요(접속 시각은 항상 기록돼요).</p>' +
       '<p>✅ <b>최종 제출 전 재확인</b>: "최종 결과물 제출하기" 단계에서 제출 버튼을 누르면 "정말 제출하시겠습니까?" 확인 창이 한 번 더 떠요. 제출 후에는 내용을 고칠 수 없으니, 실수로 누르지 않도록 확인 후 진행해 주세요.</p>' +
       '<p>🔐 <b>전체 비밀번호 초기화(관리자 권한)</b>: 교사로 인증된 화면 상단(<b>처음으로</b> 버튼 왼쪽)에서 <b>전체 비밀번호 초기화</b> 버튼을 누르면 등록된 학생 전원의 비밀번호가 한 번에 초기화돼요. 개별 학생 하나만 초기화하려면 그 학생의 상세 화면에서 <b>비밀번호 초기화</b> 버튼을 대신 사용하세요. 전체 초기화는 되돌릴 수 없으니 실행 전 확인 창의 인원 수를 꼭 확인해 주세요.</p>' +
-      '<p>👥 <b>가입한 회원 목록</b>: 학생 명단(학번·이름·단계별 진행 상황)은 인증된 교사라면 누구나 교사 대시보드에서 볼 수 있어요. 또한 대시보드 맨 위 "등록된 교사" 카드에서는 지금까지 같은 교사 비밀번호로 입장해 이름을 등록한 모든 교사 목록을 확인할 수 있어요 — 우리 학급을 함께 담당하는 교사가 누구누구인지 서로 알 수 있도록요.</p>' +
+      '<p>👥 <b>가입한 회원 목록</b>: 학생 명단(학번·이름·단계별 진행 상황)은 인증된 교사라면 누구나 교사 대시보드에서 볼 수 있어요. 또한 대시보드 맨 위 "등록된 교사" 카드에서는 지금까지 각자의 개인 비밀번호로 등록한 모든 교사 목록을 확인할 수 있어요 — 우리 학급을 함께 담당하는 교사가 누구누구인지 서로 알 수 있도록요.</p>' +
       (CLOUD_ENABLED ?
       '<p>☁️ <b>여러 컴퓨터에서 함께 관리하기(클라우드 동기화)</b>: 화면 위쪽 부제목 옆에 "☁ 동기화됨" 표시가 보이면, 이 파일은 클라우드 저장소와 연결되어 있어서 <b>백업 파일을 주고받지 않아도</b> 서로 다른 컴퓨터에서 쌓은 기록이 자동으로 합쳐져요. 예를 들어 교무실 컴퓨터에서 학생을 등록하고, 다음 시간에 컴퓨터실 PC로 접속해도 같은 학생 명단과 기록이 그대로 보여요. 다만 (1) 인터넷 연결이 필요하고, (2) 다른 컴퓨터의 변화가 보이기까지 최대 7초 정도(또는 화면 전환 시 즉시) 걸릴 수 있고, (3) 아주 드물게 여러 사람이 정확히 같은 순간 같은 학생의 같은 항목을 동시에 고치면 나중에 저장된 내용이 앞선 내용을 덮어써요. 그리고 이 동기화는 "이 파일 주소 + 학급 코드"를 아는 사람이면 누구나 접속 가능한 방식이라 실제 로그인 인증은 아니에요 — 그래도 만약을 대비해 아래 백업 기능으로 가끔 백업해 두는 걸 권장해요.</p>' : '') +
       '<p>💾 <b>데이터 백업·복원'+(CLOUD_ENABLED?'':' (중요!)')+'</b>: '+(CLOUD_ENABLED
         ? '클라우드 동기화가 있어도, 혹시 모를 사고(실수로 학생을 지우거나, 클라우드 설정이 꼬이는 경우 등)에 대비해 가끔 백업해 두면 안전해요.'
         : '이 페이지는 서버가 없어서 <b>지금 열려 있는 이 파일(브라우저)에만</b> 모든 기록이 저장돼요. 그래서 이 파일의 새 버전을 새로 내려받아 열거나 다른 기기·다른 브라우저로 열면, 겉보기엔 같은 앱이어도 저장 공간은 서로 완전히 분리되어 있어서 이전 데이터가 자동으로 이어지지 않아요(교사 초기 설정 화면이 다시 나오는 것도 같은 이유예요 — 그 파일에서는 아직 아무 설정도 저장된 적이 없다는 뜻이에요).'
       )+' 교사 대시보드의 <b>데이터 백업·복원</b> 카드에서 <b>백업 파일 내려받기(.json)</b>로 전체 데이터를 챙겨두고, 필요할 때 그 화면에서 <b>백업 파일 불러오기</b>로 다시 불러와 이어가세요.'+(CLOUD_ENABLED?'':' 특히 이 앱의 새 버전을 받을 때마다(기능 추가 요청 후 등) 그 직전에 꼭 백업해 두는 걸 권장해요.')+'</p>' +
-      '<p>🔑 <b>교사 비밀번호를 잊었다면</b>: 이미 로그인한 상태에서 비밀번호만 바꾸고 싶다면 교사 대시보드의 <b>학급 정보 수정</b>에서 "비밀번호 변경" 칸에 새 비밀번호를 입력하고 저장하면 돼요. 반대로 <b>비밀번호 자체를 잊어서 로그인이 안 될 때</b>는, 교사 인증 화면(비밀번호 입력 화면) 하단의 <b>여기서 초기화</b>를 누르세요 — 학교·과목·학급 설정과 학생 명단·기록은 그대로 남고, 교사 비밀번호만 지워져서 새 비밀번호를 다시 설정하는 화면으로 이동해요. 서버가 없는 파일이라 본인 확인 절차는 따로 없으니(학생 비밀번호 초기화처럼) 이 화면에 접근할 수 있는 사람은 누구나 실행할 수 있다는 점을 참고하세요 — 신뢰할 수 있는 사람만 이 기기를 쓰도록 관리해 주세요.</p>' +
+      '<p>🔑 <b>교사 비밀번호 체계(2026-12-11 개편)</b>: 평소 로그인은 교사 각자의 이름과 <b>개인 비밀번호</b>만으로 합니다 — 다른 교사가 자기 비밀번호를 재설정해도 내 로그인에는 전혀 영향이 없어요. 처음 오는 선생님이거나 개인 비밀번호를 잊었다면, 교사 로그인 화면 하단의 <b>등록 · 재설정</b>에서 "학급 참가 코드"(다른 선생님에게 미리 공유받는 코드)를 입력하고 새 개인 비밀번호를 설정하면 돼요 — 이 과정은 그 교사 한 명의 계정만 바꾸고 다른 교사에게는 영향이 없습니다. 참가 코드 자체를 아무도 기억하지 못한다면 그 화면의 <b>코드 초기화</b>로 참가 코드만 다시 설정할 수 있는데, 이때도 이미 등록된 교사들의 개인 비밀번호는 그대로 유지됩니다. 서버가 없는 파일이라 본인 확인 절차는 따로 없으니(학생 비밀번호 초기화처럼) 이 화면들에 접근할 수 있는 사람은 누구나 실행할 수 있다는 점을 참고하세요 — 신뢰할 수 있는 사람만 이 기기를 쓰도록 관리해 주세요.</p>' +
       '</div>' +
       '<div style="text-align:right;margin-top:14px;"><button data-action="close-help" class="primary small">닫기</button></div>' +
     '</div>' +
@@ -3485,22 +3529,53 @@ function teacherNameDatalist(){
 }
 
 function screenTeacherAuth(){
-  if(!STATE.meta.teacherPasscode){ VIEW.screen='teacherSetup'; return screenTeacherSetup(); }
+  if(!(STATE.meta.teachers && STATE.meta.teachers.length)){ VIEW.screen='teacherSetup'; return screenTeacherSetup(); }
   return masthead(null) +
   '<div class="backlink no-print"><button class="ghost small" data-action="go-home">← 처음으로</button></div>' +
   '<div class="card" style="max-width:400px;margin:0 auto;">' +
-    '<h3>교사 인증</h3>' +
-    '<p class="faint">학급 설정 시 지정한 비밀번호와 본인 이름을 입력하세요. 최대 '+MAX_TEACHERS_HINT+'명의 교사가 함께 피드백을 남길 수 있습니다.</p>' +
+    '<h3>교사 로그인</h3>' +
+    '<p class="faint">본인 이름과 개인 비밀번호를 입력하세요. 최대 '+MAX_TEACHERS_HINT+'명의 교사가 함께 피드백을 남길 수 있습니다.</p>' +
     '<form data-form="teacher-auth">' +
-      '<div class="field"><label>비밀번호</label><input type="password" name="passcode" value="'+escapeHtml(DRAFTS.passcodeAttempt)+'" required></div>' +
       '<div class="field"><label>담당 교사 이름</label>' +
         '<input name="teacherName" list="teacherNameList" placeholder="예: 김민지" value="'+escapeHtml(DRAFTS.teacherNameAttempt)+'" required>' +
         '<datalist id="teacherNameList">'+teacherNameDatalist()+'</datalist>' +
         (STATE.meta.teachers && STATE.meta.teachers.length? '<p class="faint" style="margin-top:6px;">등록된 교사: '+escapeHtml(STATE.meta.teachers.join(', '))+'</p>' : '') +
       '</div>' +
+      '<div class="field"><label>내 비밀번호</label><input type="password" name="passcode" value="'+escapeHtml(DRAFTS.passcodeAttempt)+'" required></div>' +
       '<button type="submit" class="primary" style="width:100%;">확인</button>' +
     '</form>' +
-    '<p class="faint" style="margin-top:10px;">비밀번호를 잊었다면 <button class="link-btn" data-action="forgot-teacher-passcode">여기서 초기화</button>하세요.</p>' +
+    '<p class="faint" style="margin-top:10px;">처음 오셨거나 비밀번호를 잊으셨다면 <button class="link-btn" data-action="go-teacher-join">여기서 등록 · 재설정</button>하세요.</p>' +
+  '</div>';
+}
+
+/**
+ * 2026-12-11 추가: "새 교사로 등록" 과 "내 비밀번호를 잊었어요"를 하나의
+ * 화면으로 합쳤습니다 — 둘 다 결국 "학급 참가 코드로 본인이 이 학급의
+ * 교사임을 증명하고, 그 이름의 teacherAccounts 항목을(새로 만들거나 덮어써서)
+ * 내가 지금 입력한 비밀번호로 설정한다"는 같은 동작이기 때문입니다. 여기서
+ * 하는 일은 이 이름 하나의 계정뿐이고, 다른 교사의 계정에는 전혀 영향이
+ * 없습니다 — 2026-12-11 사고(한 명의 재설정이 전원을 잠그던 문제)의 핵심
+ * 해결책입니다.
+ */
+function screenTeacherJoin(){
+  var hasCode = !!STATE.meta.teacherPasscode;
+  return masthead(null) +
+  '<div class="backlink no-print"><button class="ghost small" data-action="go-teacher-login">← 로그인으로</button></div>' +
+  '<div class="card" style="max-width:420px;margin:0 auto;">' +
+    '<h3>교사 등록 · 비밀번호 재설정</h3>' +
+    '<p class="faint">학급 참가 코드를 입력하면, 처음 등록하는 이름은 새 교사로 등록되고 이미 등록된 이름은 그 교사만의 비밀번호가 새로 설정됩니다. <b>다른 교사의 비밀번호나 로그인에는 전혀 영향이 없습니다.</b>' +
+      (hasCode ? '' : ' (지금은 참가 코드가 없는 상태입니다 — 아래에 입력하는 값이 새 참가 코드가 되니, 설정 후 다른 선생님들께 꼭 알려주세요.)') +
+    '</p>' +
+    '<form data-form="teacher-join">' +
+      '<div class="field"><label>담당 교사 이름</label>' +
+        '<input name="teacherName" list="teacherNameList" placeholder="예: 김민지" required>' +
+        '<datalist id="teacherNameList">'+teacherNameDatalist()+'</datalist>' +
+      '</div>' +
+      '<div class="field"><label>학급 참가 코드</label><input type="password" name="joinCode" placeholder="'+(hasCode?'다른 선생님에게 공유받은 코드':'새로 만들 참가 코드')+'" required></div>' +
+      '<div class="field"><label>새 개인 비밀번호</label><input type="password" name="newPasscode" placeholder="앞으로 로그인에 쓸 나만의 비밀번호" required></div>' +
+      '<button type="submit" class="primary" style="width:100%;">등록 · 재설정 완료</button>' +
+    '</form>' +
+    '<p class="faint" style="margin-top:10px;">학급 참가 코드 자체를 잊으셨다면 <button class="link-btn" data-action="reset-join-code">여기서 코드 초기화</button>하세요. (이미 개인 비밀번호를 설정해 둔 다른 선생님들의 로그인에는 영향이 없습니다.)</p>' +
   '</div>';
 }
 
@@ -3513,12 +3588,12 @@ function regionOptions(){
 }
 
 function screenTeacherSetup(){
-  var isFirstTime = !STATE.meta.teacherPasscode;
+  var isFirstTime = !(STATE.meta.teachers && STATE.meta.teachers.length);
   return masthead(null) +
   '<div class="backlink no-print"><button class="ghost small" data-action="go-home">← 처음으로</button></div>' +
   '<div class="card" style="max-width:520px;margin:0 auto;">' +
     '<h3>'+(isFirstTime? '학급 최초 설정' : '학급 정보 수정')+'</h3>' +
-    (isFirstTime? '<p class="faint">여러 학교에서 함께 쓸 수 있도록 지역과 학교명을 먼저 설정하고, 과목명과 비밀번호, 담당 교사 이름을 설정하면 교사 관리 화면을 사용할 수 있습니다.</p>' : '') +
+    (isFirstTime? '<p class="faint">여러 학교에서 함께 쓸 수 있도록 지역과 학교명을 먼저 설정하고, 과목명, 다른 선생님과 공유할 학급 참가 코드, 담당 교사 이름과 본인만의 비밀번호를 설정하면 교사 관리 화면을 사용할 수 있습니다.</p>' : '') +
     '<form data-form="teacher-setup">' +
       '<div class="row">' +
         '<div class="field"><label>지역(시·도)</label><select name="region">'+regionOptions()+'</select></div>' +
@@ -3526,8 +3601,11 @@ function screenTeacherSetup(){
       '</div>' +
       '<div class="field"><label>과목명</label><input name="subjectName" value="'+escapeHtml(STATE.meta.subjectName)+'" placeholder="예: 한국지리 개별 탐구 활동" required></div>' +
       '<div class="field"><label>학급명</label><input name="className" value="'+escapeHtml(STATE.meta.className)+'" placeholder="예: 1학년 3반"></div>' +
-      (isFirstTime? '<div class="field"><label>담당 교사 이름</label><input name="teacherName" placeholder="예: 김민지" required></div>' : '') +
-      '<div class="field"><label>'+(isFirstTime?'비밀번호 설정':'비밀번호 변경 (선택)')+'</label><input type="password" name="passcode" placeholder="'+(isFirstTime?'교사 확인용 비밀번호':'변경하지 않으려면 비워두세요')+'" '+(isFirstTime?'required':'')+'></div>' +
+      (isFirstTime?
+        '<div class="field"><label>담당 교사 이름</label><input name="teacherName" placeholder="예: 김민지" required></div>' +
+        '<div class="field"><label>학급 참가 코드 설정</label><input type="password" name="joinCode" placeholder="다른 선생님과 공유할 코드" required></div>' +
+        '<div class="field"><label>내 개인 비밀번호 설정</label><input type="password" name="newPasscode" placeholder="본인만 사용할 비밀번호" required></div>'
+        : '') +
       '<button type="submit" class="primary" style="width:100%;">'+(isFirstTime?'설정 완료':'저장')+'</button>' +
     '</form>' +
   '</div>';
@@ -3549,7 +3627,7 @@ function teacherRosterHtml(){
   }).join(' ');
   return '<div class="card tight">' +
     '<div class="hgroup"><h4 style="margin:0;">👩‍🏫 등록된 교사 ('+teachers.length+'명)</h4>' +
-      '<span class="faint" style="font-size:12.5px;">같은 비밀번호로 입장해 이름을 등록한 모든 교사가 여기서 서로를 확인할 수 있어요</span></div>' +
+      '<span class="faint" style="font-size:12.5px;">각자의 비밀번호로 등록한 모든 교사가 여기서 서로를 확인할 수 있어요</span></div>' +
     (teachers.length? '<div style="display:flex;gap:6px;flex-wrap:wrap;">'+chips+'</div>' : '<p class="faint">아직 등록된 교사가 없습니다.</p>') +
   '</div>';
 }
@@ -4927,7 +5005,7 @@ function handleAction(action, el){
       break;
     case 'enter-teacher':
       // 이 기기가 아직 최신 클라우드 상태를 못 받아왔다면(특히 오랫동안 안
-      // 연 기기이거나 처음 여는 기기), 비밀번호가 로컬 캐시에 없다는 이유만
+      // 연 기기이거나 처음 여는 기기), 교사 명단이 로컬 캐시에 없다는 이유만
       // 으로 "학급 최초 설정" 화면으로 잘못 보내질 수 있습니다. 이미 다른
       // 선생님이 설정을 끝낸 학급인데 이 화면에서 다시 "설정 완료"를 누르면
       // 기존 학급 전체(교사 명단·반 정보 등)가 통째로 새 값으로 덮어써지는
@@ -4936,12 +5014,16 @@ function handleAction(action, el){
       // 조용히 재시도한 뒤(pullFromCloudWithRetry), 그래도 안 되면 실패해도
       // 조용히 로컬 상태로 진행되어 오프라인에서도 계속 동작합니다.
       pullFromCloudWithRetry().then(function(){
-        VIEW.screen = STATE.meta.teacherPasscode ? 'teacherAuth' : 'teacherSetup';
+        VIEW.screen = (STATE.meta.teachers && STATE.meta.teachers.length) ? 'teacherAuth' : 'teacherSetup';
         render();
       });
       break;
-    case 'forgot-teacher-passcode':
-      doForgotTeacherPasscode(); break;
+    case 'go-teacher-join':
+      VIEW.screen = 'teacherJoin'; render(); break;
+    case 'go-teacher-login':
+      VIEW.screen = 'teacherAuth'; render(); break;
+    case 'reset-join-code':
+      doResetClassJoinCode(); break;
     case 'back-to-dashboard':
       VIEW.screen='teacherDashboard'; VIEW.studentId=null; render(); pullFromCloud(); break;
     case 'open-student': {
@@ -5197,54 +5279,111 @@ function handleForm(kind, form){
     }
     });
   } else if(kind==='teacher-auth'){
-    var pass = (fd.get('passcode')||'').toString();
+    // 2026-12-11부터: 평소 로그인은 교사별 "자기만의" 비밀번호
+    // (STATE.meta.teacherAccounts[이름])만 확인합니다 — 더 이상
+    // teacherPasscode(학급 참가 코드)와 비교하지 않고, 로그인 과정에서
+    // teachers 명단이나 meta를 전혀 건드리지도 않습니다(그래서 평소 로그인은
+    // 아래 saveState/meta push 자체가 없습니다). 처음 오는 이름이거나
+    // 비밀번호를 잊은 경우는 아래 teacher-join(교사 등록·비밀번호 재설정)
+    // 화면으로 안내합니다 — 그 화면에서의 재설정은 그 이름 하나의 계정만
+    // 바꾸므로, 여기 있는 다른 교사의 로그인에는 전혀 영향이 없습니다.
+    var loginPw = (fd.get('passcode')||'').toString();
     var tname = (fd.get('teacherName')||'').toString().trim();
     if(!tname){ toast('교사 이름을 입력하세요.'); return; }
-    // 로그인하는 이 기기의 로컬 캐시가 오래됐을 수 있습니다(다른 선생님이
-    // 다른 기기에서 비밀번호를 바꿨거나 교사 명단에 새로 추가됐는데, 이
-    // 기기는 아직 그걸 못 받아온 상태). 그 상태에서 바로 이름을 추가해
-    // 저장하면, 이 기기가 모르고 있던 다른 선생님들이 통째로 지워지는
-    // 사고로 이어집니다(add-student가 중복 확인 전에 pull하는 것과 같은
-    // 이유) — 그래서 교사 명단을 건드리기 전에 먼저 클라우드 최신 상태를
-    // 받아옵니다(느리거나 끊기는 네트워크에서는 pullFromCloudWithRetry가
-    // 몇 차례 조용히 재시도합니다).
+    // 이 기기의 로컬 캐시가 오래됐을 수 있습니다(다른 선생님이 다른 기기에서
+    // 방금 자기 비밀번호를 재설정했는데, 이 기기는 아직 그걸 못 받아온
+    // 상태) — 비교 전에 먼저 클라우드 최신 상태를 받아옵니다(느리거나
+    // 끊기는 네트워크에서는 pullFromCloudWithRetry가 몇 차례 조용히
+    // 재시도합니다).
     pullFromCloudWithRetry().then(function(){
-      if(pass !== STATE.meta.teacherPasscode){
-        // 방금 시도한 pullFromCloud()가 실패했다면(CLOUD_SYNC.lastError가
-        // 남아있음, 보통 느리거나 불안정한 네트워크 때문), 이 비교는 사실
-        // 최신 클라우드 값이 아니라 이 기기에 남아있던 예전 로컬 캐시
-        // 값과 비교한 것입니다. 그 캐시가 어떤 이유로든 실제 최신 비밀번호와
-        // 달라져 있으면, 비밀번호를 정확히 입력했는데도 "비밀번호가 올바르지
-        // 않습니다"라고 잘못 안내되어 — 정말 비밀번호를 잊은 것과 구분할 수
-        // 없는 혼란을 줍니다. 학생 로그인 화면에는 이미 같은 보호(존재하지
-        // 않는 학번 처리에서 CLOUD_SYNC.lastError 확인)가 있었는데, 교사
-        // 인증 화면에는 빠져 있었던 부분이라 똑같이 맞춰줍니다.
+      var account = STATE.meta.teacherAccounts && STATE.meta.teacherAccounts[tname];
+      if(!account || !account.passwordHash){
+        toast('"'+tname+'" 이름으로 등록된 개인 비밀번호가 없습니다. 아래 "등록 · 재설정"에서 먼저 등록하세요.');
+        return;
+      }
+      hashPassword(loginPw, account.passwordSalt).then(function(hash){
+        if(hash !== account.passwordHash){
+          // 방금 시도한 pullFromCloud()가 실패했다면(CLOUD_SYNC.lastError가
+          // 남아있음, 보통 느리거나 불안정한 네트워크 때문), 이 비교는 사실
+          // 최신 클라우드 값이 아니라 이 기기에 남아있던 예전 로컬 캐시
+          // 값과 비교한 것입니다. 그 캐시가 어떤 이유로든 실제 최신
+          // 비밀번호와 달라져 있으면, 비밀번호를 정확히 입력했는데도
+          // "비밀번호가 올바르지 않습니다"라고 잘못 안내되어 — 정말
+          // 비밀번호를 잊은 것과 구분할 수 없는 혼란을 줍니다(학생 로그인
+          // 화면과 같은 보호).
+          if(CLOUD_ENABLED && CLOUD_SYNC.lastError){
+            toast('서버와의 연결이 원활하지 않아 최신 비밀번호를 확인하지 못했습니다. 네트워크 연결을 확인하고 잠시 후 다시 시도해주세요.');
+          } else {
+            toast('비밀번호가 올바르지 않습니다. 잊으셨다면 아래 "등록 · 재설정"을 이용하세요.');
+          }
+          return;
+        }
+        VIEW.teacherAuthed = true; VIEW.role='teacher'; VIEW.teacherName = tname; VIEW.screen='teacherDashboard';
+        DRAFTS.passcodeAttempt=''; DRAFTS.teacherNameAttempt='';
+        render();
+      });
+    });
+  } else if(kind==='teacher-join'){
+    // 2026-12-11 추가: "새 교사로 등록"과 "내 비밀번호를 잊었어요"를 함께
+    // 처리합니다 — 학급 참가 코드로 "이 학급의 교사가 맞다"는 것만 확인한
+    // 뒤, 입력한 이름 하나의 teacherAccounts 항목만 새로 만들거나 덮어씁니다.
+    // 다른 교사의 계정은 전혀 건드리지 않으므로, 한 명이 등록/재설정해도
+    // 나머지 교사들은 평소처럼 자기 비밀번호로 계속 로그인할 수 있습니다.
+    var joinName = (fd.get('teacherName')||'').toString().trim();
+    var joinCode = (fd.get('joinCode')||'').toString();
+    var joinNewPw = (fd.get('newPasscode')||'').toString();
+    if(!joinName){ toast('교사 이름을 입력하세요.'); return; }
+    if(!joinCode){ toast('학급 참가 코드를 입력하세요.'); return; }
+    if(!joinNewPw){ toast('새로 사용할 개인 비밀번호를 입력하세요.'); return; }
+    // 참가 코드/교사 명단을 건드리기 전에 먼저 최신 상태를 받아옵니다 — 다른
+    // 선생님이 다른 기기에서 이미 참가 코드를 바꿨거나 다른 교사를 등록한
+    // 경우를 이 기기가 모른 채 덮어쓰지 않도록(teacher-auth와 같은 이유).
+    pullFromCloudWithRetry().then(function(){
+      var currentCode = STATE.meta.teacherPasscode;
+      if(currentCode && joinCode !== currentCode){
         if(CLOUD_ENABLED && CLOUD_SYNC.lastError){
-          toast('서버와의 연결이 원활하지 않아 최신 비밀번호를 확인하지 못했습니다. 네트워크 연결을 확인하고 잠시 후 다시 시도해주세요.');
+          toast('서버와의 연결이 원활하지 않아 최신 참가 코드를 확인하지 못했습니다. 네트워크 연결을 확인하고 잠시 후 다시 시도해주세요.');
         } else {
-          toast('비밀번호가 올바르지 않습니다.');
+          toast('학급 참가 코드가 올바르지 않습니다.');
         }
         return;
       }
-      if(!STATE.meta.teachers) STATE.meta.teachers = [];
-      if(STATE.meta.teachers.indexOf(tname)===-1){
-        if(STATE.meta.teachers.length >= MAX_TEACHERS_HINT){
-          var proceed = window.confirm('이미 '+MAX_TEACHERS_HINT+'명의 교사('+STATE.meta.teachers.join(', ')+')가 이 학급에 등록되어 있습니다. 그래도 "'+tname+'"(으)로 계속하시겠습니까?');
+      var dirtyFields = [];
+      // 참가 코드가 아직 없다면(최초 설정 전, 또는 누군가 참가 코드 자체를
+      // 초기화한 직후) 지금 입력한 값이 새 참가 코드가 됩니다.
+      if(!currentCode){ STATE.meta.teacherPasscode = joinCode; dirtyFields.push('teacherPasscode'); }
+      var salt = randomSalt();
+      hashPassword(joinNewPw, salt).then(function(hash){
+        if(!STATE.meta.teachers) STATE.meta.teachers = [];
+        if(STATE.meta.teachers.indexOf(joinName)===-1 && STATE.meta.teachers.length >= MAX_TEACHERS_HINT){
+          var proceed = window.confirm('이미 '+MAX_TEACHERS_HINT+'명의 교사('+STATE.meta.teachers.join(', ')+')가 이 학급에 등록되어 있습니다. 그래도 "'+joinName+'"(으)로 계속하시겠습니까?');
           if(!proceed) return;
         }
-        STATE.meta.teachers.push(tname);
-      }
-      VIEW.teacherAuthed = true; VIEW.role='teacher'; VIEW.teacherName = tname; VIEW.screen='teacherDashboard';
-      DRAFTS.passcodeAttempt=''; DRAFTS.teacherNameAttempt='';
-      saveState(true, {type:'meta'}).then(render);
+        if(!STATE.meta.teacherAccounts) STATE.meta.teacherAccounts = {};
+        var hadAccount = !!(STATE.meta.teacherAccounts[joinName] && STATE.meta.teacherAccounts[joinName].passwordHash);
+        STATE.meta.teacherAccounts[joinName] = {
+          passwordHash: hash, passwordSalt: salt,
+          createdAt: (STATE.meta.teacherAccounts[joinName] && STATE.meta.teacherAccounts[joinName].createdAt) || nowISO(),
+          updatedAt: nowISO()
+        };
+        markTeacherAccountDirty(joinName);
+        if(STATE.meta.teachers.indexOf(joinName)===-1) STATE.meta.teachers.push(joinName);
+        if(dirtyFields.length) markMetaScalarDirty(dirtyFields);
+        logDebugEvent('teacherAccountJoinOrReset', {name: joinName, hadAccountBefore: hadAccount, setNewJoinCode: dirtyFields.length>0});
+        VIEW.teacherAuthed = true; VIEW.role='teacher'; VIEW.teacherName = joinName; VIEW.screen='teacherDashboard';
+        DRAFTS.passcodeAttempt=''; DRAFTS.teacherNameAttempt='';
+        saveState(true, {type:'meta'}).then(function(){
+          render();
+          toast(hadAccount? '개인 비밀번호가 새로 설정되었습니다.' : '새 교사로 등록되었습니다.');
+        });
+      });
     });
   } else if(kind==='teacher-setup'){
     var region = (fd.get('region')||'').toString().trim();
     var schoolName = (fd.get('schoolName')||'').toString().trim();
     var subjectName = (fd.get('subjectName')||'').toString().trim() || '개별 탐구 활동';
     var className = (fd.get('className')||'').toString().trim();
-    var passcode = (fd.get('passcode')||'').toString();
-    var isFirstTime = !STATE.meta.teacherPasscode;
+    var isFirstTime = !(STATE.meta.teachers && STATE.meta.teachers.length);
     // "학급 정보 수정"(edit-subject)으로 들어온 경우는 이미 설정된 학급을
     // 고치는 중이라, 이 기기에 캐시된 교사 명단 등이 오래됐을 수 있습니다.
     // 여기서 저장하면 STATE.meta 전체가 그대로 클라우드에 실려 나가므로
@@ -5253,28 +5392,47 @@ function handleForm(kind, form){
     // 어차피 비어 있을 상황이라 pull이 의미가 없어 건너뜁니다.
     var prep = isFirstTime ? Promise.resolve() : pullFromCloudWithRetry();
     prep.then(function(){
-      if(isFirstTime){
-        var setupName = (fd.get('teacherName')||'').toString().trim();
-        if(!setupName){ toast('담당 교사 이름을 입력하세요.'); return; }
-        if(!STATE.meta.teachers) STATE.meta.teachers = [];
-        if(STATE.meta.teachers.indexOf(setupName)===-1) STATE.meta.teachers.push(setupName);
-        VIEW.teacherName = setupName;
-      }
-      STATE.meta.region = region;
-      STATE.meta.schoolName = schoolName;
-      STATE.meta.subjectName = subjectName;
-      STATE.meta.className = className;
       // 방금 이 화면에서 실제로 입력/제출한 필드만 "의도적으로 바꿨다"고
       // 표시합니다 — buildSafeMetaForPush가 이 표시 없는 필드는 서버의
       // 현재 값을 그대로 지키도록(이 기기의 오래된 캐시로 덮어쓰지 않도록)
       // 하기 위해서입니다. 바로 위 markMetaScalarDirty 정의부 주석 참고.
+      // "학급 정보 수정"(isFirstTime이 아닌 경우)은 region/schoolName/
+      // subjectName/className만 바꿉니다 — teacherPasscode(참가 코드)는 더
+      // 이상 이 화면에서 바꾸지 않습니다(참가 코드 변경은 별도의 "코드
+      // 초기화" 기능으로만, doResetClassJoinCode 참고).
       var dirtyFields = ['region','schoolName','subjectName','className'];
-      if(passcode){ STATE.meta.teacherPasscode = passcode; dirtyFields.push('teacherPasscode'); }
-      else if(isFirstTime){ toast('비밀번호를 설정하세요.'); return; }
-      markMetaScalarDirty(dirtyFields);
-      logDebugEvent('teacherSetupSave', {isFirstTime: isFirstTime, fields: dirtyFields});
-      VIEW.teacherAuthed = true; VIEW.role='teacher'; VIEW.screen='teacherDashboard';
-      saveState(true, {type:'meta'}).then(function(){ render(); toast('저장되었습니다.'); });
+      function finishSetup(){
+        STATE.meta.region = region;
+        STATE.meta.schoolName = schoolName;
+        STATE.meta.subjectName = subjectName;
+        STATE.meta.className = className;
+        markMetaScalarDirty(dirtyFields);
+        logDebugEvent('teacherSetupSave', {isFirstTime: isFirstTime, fields: dirtyFields});
+        VIEW.teacherAuthed = true; VIEW.role='teacher'; VIEW.screen='teacherDashboard';
+        saveState(true, {type:'meta'}).then(function(){ render(); toast('저장되었습니다.'); });
+      }
+      if(isFirstTime){
+        var setupName = (fd.get('teacherName')||'').toString().trim();
+        var joinCode = (fd.get('joinCode')||'').toString();
+        var setupPw = (fd.get('newPasscode')||'').toString();
+        if(!setupName){ toast('담당 교사 이름을 입력하세요.'); return; }
+        if(!joinCode){ toast('학급 참가 코드를 설정하세요(다른 선생님과 공유할 코드입니다).'); return; }
+        if(!setupPw){ toast('본인만 사용할 개인 비밀번호를 설정하세요.'); return; }
+        var salt = randomSalt();
+        hashPassword(setupPw, salt).then(function(hash){
+          if(!STATE.meta.teachers) STATE.meta.teachers = [];
+          if(STATE.meta.teachers.indexOf(setupName)===-1) STATE.meta.teachers.push(setupName);
+          if(!STATE.meta.teacherAccounts) STATE.meta.teacherAccounts = {};
+          STATE.meta.teacherAccounts[setupName] = {passwordHash:hash, passwordSalt:salt, createdAt:nowISO(), updatedAt:nowISO()};
+          markTeacherAccountDirty(setupName);
+          STATE.meta.teacherPasscode = joinCode;
+          dirtyFields.push('teacherPasscode');
+          VIEW.teacherName = setupName;
+          finishSetup();
+        });
+      } else {
+        finishSetup();
+      }
     });
   } else if(kind==='deadlines'){
     STAGE_ORDER.forEach(function(st){
@@ -5989,38 +6147,43 @@ function doResetAllPasswords(){
 }
 
 /**
- * 교사 비밀번호는 학생 것과 달리 "이미 로그인한 사람이 남을 초기화해 주는"
- * 구조를 쓸 수 없습니다 — 교사보다 위에 있는 역할이 없기 때문이에요. 그래서
- * 이 초기화는 교사 인증 화면(잠긴 상태)에서 바로 실행됩니다. 학교/과목/학급
- * 설정과 학생 명단·기록은 전혀 건드리지 않고 STATE.meta.teacherPasscode만
- * 비워서, 다음 화면에서 새 비밀번호를 다시 설정하게 만듭니다. 서버가 없는
- * 파일이라 "본인 확인" 자체가 불가능하므로 — 이 기기에 접근할 수 있는 사람은
- * 누구나 이 버튼으로 초기화할 수 있다는 점을 확인 창에서 분명히 안내합니다
- * (공용 기기 물리적 접근을 신뢰 경계로 삼는 이 앱의 다른 부분들과 동일한 전제).
+ * ★ 2026-12-11 재설계 ★ — 예전에는 이 버튼이 "교사 전체가 공유하는 단 하나의
+ * 로그인 비밀번호"를 지워서, 한 명이 눌러도 모든 교사가 함께 로그아웃되고
+ * 전부 새 비밀번호를 다시 알아야 했습니다(실제 사고: 2026-12-11, 새로 합류한
+ * 교사가 반복 초기화하면서 다른 선생님들이 계속 잠김). 이제 teacherPasscode는
+ * "학급 참가 코드"일 뿐이고, 교사들의 평소 로그인은 각자의
+ * STATE.meta.teacherAccounts 항목만 봅니다 — 그래서 이 버튼은 그 참가 코드
+ * 하나만 지우고, 이미 등록된 교사들의 개인 비밀번호(teacherAccounts)는 전혀
+ * 건드리지 않습니다. 영향받는 것은 "앞으로 새 교사가 등록하거나, 누군가 자기
+ * 비밀번호를 재설정할 때" 뿐입니다(둘 다 teacherJoin 화면에서 이 코드를
+ * 요구합니다). 교사보다 위에 있는 역할이 없고 서버도 없는 파일이라 "본인 확인"
+ * 자체가 불가능하므로 — 이 기기에 접근할 수 있는 사람은 누구나 이 버튼으로
+ * 초기화할 수 있다는 점을 확인 창에서 분명히 안내합니다(공용 기기 물리적
+ * 접근을 신뢰 경계로 삼는 이 앱의 다른 부분들과 동일한 전제).
  */
-function doForgotTeacherPasscode(){
+function doResetClassJoinCode(){
   var confirmReset = window.confirm(
-    '⚠ 교사 비밀번호 초기화\n\n' +
-    '초기화하면 학교·과목·학급 설정과 학생 명단·기록은 그대로 유지되지만, 교사 비밀번호는 지워져서 ' +
-    '바로 다음 화면에서 새 비밀번호를 처음부터 다시 설정하게 됩니다.\n\n' +
+    '⚠ 학급 참가 코드 초기화\n\n' +
+    '초기화해도 학교·과목·학급 설정, 학생 명단·기록, 그리고 이미 등록된 교사들의 개인 비밀번호는 모두 그대로 유지됩니다. ' +
+    '바뀌는 것은 "새로 교사로 등록하거나 개인 비밀번호를 재설정할 때" 필요한 참가 코드뿐입니다.\n\n' +
     '이 기능은 본인 확인 없이 누구나 실행할 수 있습니다(서버가 없는 파일이라 다른 방법이 없어요) — ' +
     '이 화면에 접근할 수 있는 사람이라면 실행할 수 있으니, 공용 기기에서는 신뢰할 수 있는 사람만 사용하도록 주의하세요.\n\n' +
     '정말 초기화할까요?'
   );
   if(!confirmReset) return;
-  logDebugEvent('forgotTeacherPasscodeReset', {});
+  logDebugEvent('classJoinCodeReset', {});
   STATE.meta.teacherPasscode = null;
   // 이 화면(잠긴 교사 인증 화면)은 pullFromCloudWithRetry를 거치지 않으므로
   // 이 기기의 schoolName/region 등 다른 스칼라 필드 캐시가 오래됐을 수
   // 있습니다 — markMetaScalarDirty로 "teacherPasscode만" 의도적으로 바꿨다고
-  // 표시해서, buildSafeMetaForPush가 나머지 필드는 서버의 현재 값을 그대로
-  // 지키게 합니다(위 markMetaScalarDirty 정의부 주석 참고).
+  // 표시해서, buildSafeMetaForPush가 나머지 필드(그리고 교사별
+  // teacherAccounts 전부)는 서버의 현재 값을 그대로 지키게 합니다(위
+  // markMetaScalarDirty 정의부 주석 참고).
   markMetaScalarDirty(['teacherPasscode']);
-  DRAFTS.passcodeAttempt = ''; DRAFTS.teacherNameAttempt = '';
   saveState(true, {type:'meta'}).then(function(){
-    VIEW.screen = 'teacherSetup';
+    VIEW.screen = 'teacherJoin';
     render();
-    toast('교사 비밀번호가 초기화되었습니다. 새 비밀번호를 설정하세요.');
+    toast('학급 참가 코드가 초기화되었습니다. "교사 등록 · 비밀번호 재설정"에서 새 코드를 설정하세요.');
   });
 }
 
