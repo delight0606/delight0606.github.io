@@ -1110,7 +1110,7 @@ function closeCelebration(){
 // 돌아갑니다. 화면 맨 아래(처음 화면)에 작게 표시되니, "분명히 새 파일을
 // 올렸는데 왜 안 고쳐졌지?" 싶을 때 이 문구를 알려주시면 실제로 새 코드가
 // 적용된 상태인지 바로 확인할 수 있습니다.
-var APP_BUILD_VERSION = '2026-12-11-teacher-manage-no-join-code';
+var APP_BUILD_VERSION = '2026-12-20-student-pdf-shows-draft';
 
 /* ============================== IndexedDB ============================== */
 var DB_NAME = 'inquiry_tracker_db_v1';
@@ -3413,7 +3413,7 @@ function renderStageEntries(entries, stage, opts){
   return topLevel.map(function(entry){
     var inner = entryInnerHtml(entry);
     if(opts.allowEdit && entry.type==='submission' && entry.id===latestSubmissionId){
-      inner += '<div style="margin-top:8px;"><button type="button" class="small ghost" data-action="start-edit-submission" data-stage="'+stage+'" data-entry="'+entry.id+'">✏️ 이 제출 내용 수정하기</button></div>';
+      inner += '<div class="no-print" style="margin-top:8px;"><button type="button" class="small ghost" data-action="start-edit-submission" data-stage="'+stage+'" data-entry="'+entry.id+'">✏️ 이 제출 내용 수정하기</button></div>';
     }
     // 교사가 남긴 피드백을 잘못 달았거나 내용을 고치고 싶을 때를 위한
     // 수정/삭제 버튼 — 교사의 학생 상세 패널(allowFeedbackManage)에서만
@@ -4769,7 +4769,28 @@ function renderStageForm(stage, deadline, student){
 
   var graphicOk = stage==='research' ? hasRequiredGraphicItem(student) : true;
 
-  return '<form data-form="stage-submit" data-stage="'+stage+'" style="margin-top:14px;border-top:1px solid var(--border);padding-top:14px;">' +
+  // ★ PDF/인쇄 시 "작성 중(아직 제출 전)" 내용이 통째로 사라지던 문제의 수정 ★
+  // @media print 규칙이 form[data-form="stage-submit"] 전체를 숨기기 때문에
+  // (제출 버튼 등 조작용 요소를 인쇄하지 않으려는 의도), 아직 제출하지 않은
+  // 단계의 실제 작성 내용(바로 이 textarea/조사 항목들)은 지금까지 학생이
+  // "내 기록 PDF로 저장"을 눌러도 전혀 인쇄되지 않았습니다 — 아직 제출 전인
+  // 학생일수록(특히 막 쓰기 시작한 경우) 받은 PDF가 거의 텅 비어 보여
+  // "PDF 다운로드가 안 된다"는 혼란으로 이어졌습니다. 세특 요약 화면의
+  // textarea(.print-only 사용, screenTeacherSummary 참고)와 똑같은 해법으로,
+  // 화면에서는 안 보이고 인쇄할 때만 나타나는 읽기 전용 사본을 폼 밖에
+  // 따로 둡니다 — entryBodyHtml은 이미 제출된 기록({mainText, items, tools})을
+  // 그대로 받아 렌더링하는 함수라 draft 객체 모양이 똑같아 그대로 재사용할
+  // 수 있습니다.
+  var draftBodyHtml = entryBodyHtml(draft);
+  var printOnlyDraftHtml = draftBodyHtml ? (
+    '<div class="print-only" style="margin-top:14px;">' +
+      '<div class="entry-meta" style="font-style:italic;">✏️ 작성 중(아직 제출 전)</div>' +
+      draftBodyHtml +
+    '</div>'
+  ) : '';
+
+  return printOnlyDraftHtml +
+  '<form data-form="stage-submit" data-stage="'+stage+'" style="margin-top:14px;border-top:1px solid var(--border);padding-top:14px;">' +
     (isEditing ? '<div class="notice info">✏️ <b>이전에 제출한 내용을 수정하고 있어요.</b> 아래에서 고친 뒤 "수정 내용 저장"을 누르면, 새 제출을 추가하는 게 아니라 바로 위 제출 내용이 그대로 갱신돼요.</div>' : '') +
     (isPast(deadline)? '<div class="notice warn">⏰ 제출 기한이 지났어요. 제출은 가능하지만 "기한 초과"로 표시됩니다'+(stage==='final'?' (발표 대상에서 제외될 수 있어요).':'.') +'</div>' : '') +
     (stage==='research' ? '<div class="notice info">💡 <b>통계지도나 표는 이렇게 만들어보세요.</b> 클로드, 챗GPT, 제미나이 같은 생성형 AI에게 정리한 자료를 주고 "이 내용을 표로 정리해줘" 또는 "이 데이터로 지역별 통계지도를 만들어줘"라고 요청해 보세요. 만들어진 화면을 캡처하거나 이미지로 저장한 뒤, 아래 조사 항목의 "자료 업로드"에 첨부하고 자료 유형을 선택하면 돼요.</div>' : '') +
@@ -5135,6 +5156,15 @@ function handleAction(action, el){
         };
         window.addEventListener('afterprint', clearPrintingDetailOnly);
       }
+      // 학생이 작성 중인 단계의 textarea/조사 항목은 매 글자마다 다시
+      // 그리면 커서 위치를 잃어버리기 때문에(app.oninput 참고), 입력할 때마다
+      // render()를 호출하지 않고 STATE.draft만 갱신해 둡니다 — 그래서 바로
+      // 위 "작성 중(아직 제출 전)" 인쇄용 사본(renderStageForm의 print-only
+      // 블록)이 실제 화면의 DOM에는 아직 "마지막으로 다시 그려졌던 시점"의
+      // 내용으로 남아있을 수 있습니다. 지금은 버튼을 누르느라 이미 타이핑을
+      // 멈춘 순간이라 다시 그려도 안전하므로, 인쇄하기 직전에 한 번 더
+      // render()를 호출해 방금까지 입력한 내용까지 확실히 반영합니다.
+      render();
       window.print();
       break;
     default: break;
