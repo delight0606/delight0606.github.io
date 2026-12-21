@@ -1110,7 +1110,7 @@ function closeCelebration(){
 // 돌아갑니다. 화면 맨 아래(처음 화면)에 작게 표시되니, "분명히 새 파일을
 // 올렸는데 왜 안 고쳐졌지?" 싶을 때 이 문구를 알려주시면 실제로 새 코드가
 // 적용된 상태인지 바로 확인할 수 있습니다.
-var APP_BUILD_VERSION = '2026-12-20-student-pdf-shows-draft';
+var APP_BUILD_VERSION = '2026-12-21-no-studentsrev-bump-on-draft';
 
 /* ============================== IndexedDB ============================== */
 var DB_NAME = 'inquiry_tracker_db_v1';
@@ -1256,6 +1256,32 @@ var CLOUD_SYNC = { lastOkAt: null, lastError: null, syncing: false };
 var CLOUD_PUSH_TIMER = null;
 var CLOUD_PENDING = { meta: false, deadlines: false, announcements: false, emailNotify: false, ids: {}, full: false };
 var CLOUD_DIRTY_IDS = {}; // ids currently queued or in-flight for push — never overwritten by an incoming pull
+// ★ 2026-12-20 추가: Firebase 다운로드량 폭증(월 2.28GB 저장 대비 113GB
+// 다운로드) 사고의 원인 및 수정 ★ — 학생이 글을 타이핑할 때마다(아직 제출
+// 전인 draft 자동저장, ~400ms 디바운스)의 push도 지금까지 "학생 기록이
+// 바뀌었다"는 신호로 보고 STATE.studentsRev를 새 값으로 바꿔 왔습니다.
+// 그런데 studentsRev가 바뀌면, 평소엔 가벼운 폴링(7초마다)만 하던 모든
+// 교사 화면이 "뭔가 바뀐 것 같다"며 그 즉시 전체 학생 트리를 통째로 다시
+// 받아옵니다(pullFromCloud의 needsFullRefresh 참고) — 그런데 교사 화면은
+// 애초에 학생의 draft(아직 제출 전인 내용)를 전혀 보여주지 않으므로
+// (teacherStudentDetailPanelHtml은 timeline만 렌더링), 그 무거운 재다운로드는
+// 매번 완전히 헛수고였습니다. 수업 시간에 여러 학생이 동시에 타이핑하고
+// 여러 선생님이 대시보드를 켜 두고 있으면, 이 "헛수고 재다운로드"가 거의
+// 끊임없이 반복되어 실제 저장 용량(수 GB)의 수십 배에 달하는 다운로드
+// 트래픽(그리고 실제 Firebase 요금 청구)으로 이어집니다.
+//
+// 수정: 학생 레코드 push 중에서도 "교사가 실제로 봐야 하는 변화"(제출·
+// 피드백·답글·승인/재검토·비밀번호 초기화·휴지통 이동 등 timeline이나
+// stageStatus 등에 실제로 영향을 주는 변화)만 이 목록에 표시해 두고
+// (markStudentPushSubstantive), flushCloudPush는 이번에 전송할 ids 중
+// 하나라도 여기 표시되어 있을 때만 studentsRev를 갱신합니다. draft만
+// 바뀐 순수 자동저장은 이 표시를 남기지 않으므로(scheduleCloudPush에
+// {draftOnly:true}로 넘어옴), studentsRev가 그대로 유지되어 교사 화면들의
+// 쓸모없는 전체 재다운로드를 더 이상 유발하지 않습니다 — 학생의 draft
+// 내용 자체는 평소처럼(pushStudentRecordSafely로) 안전하게 클라우드에
+// 계속 저장되니, 다른 기기에서 이어서 쓰는 기능에는 전혀 영향이 없습니다.
+var CLOUD_SUBSTANTIVE_IDS = {};
+function markStudentPushSubstantive(id){ if(id) CLOUD_SUBSTANTIVE_IDS[id] = true; }
 var CLOUD_META_DIRTY = false; // meta(학교/반/과목/교사명단/비밀번호) 전용으로 현재 전송 대기/전송 중 — CLOUD_DIRTY_IDS와 같은 보호를, meta 하나에만 적용
 var CLOUD_DEADLINES_DIRTY = false; // deadlines 전용으로 현재 전송 대기/전송 중 — meta와 완전히 분리된 보호. (과거에는 meta와 deadlines를 항상 같이 묶어서 보내서, 교사 로그인처럼 deadlines와 무관한 meta 저장이 이 기기에 캐시된 "옛 deadlines" 값까지 같이 실어 보내 다른 기기가 방금 고친 마감 기한을 되돌려버리는 사고가 있었음 — 지금은 meta/deadlines를 서로 독립적으로 추적·전송함)
 var CLOUD_ANNOUNCEMENTS_DIRTY = false; // 교사 안내 메시지(STATE.announcements) 전용 — meta/deadlines와 같은 이유로 독립적으로 추적·전송함
@@ -2290,8 +2316,14 @@ function scheduleCloudPush(hint){
     } else if(hint.type==='student' && hint.id){
       CLOUD_PENDING.ids[hint.id] = true;
       CLOUD_DIRTY_IDS[hint.id] = true;
+      // draftOnly:true로 명시된 경우(학생이 아직 제출하지 않은 글을 타이핑/
+      // 항목 추가·삭제하는 자동저장)만 studentsRev를 갱신하지 않습니다 — 바로
+      // 위 CLOUD_SUBSTANTIVE_IDS 설명 참고. 그 외의 모든 학생 기록 변경(제출,
+      // 피드백, 답글, 승인/재검토, 비밀번호 초기화, 삭제/복원 등)은 지금까지와
+      // 똑같이 studentsRev를 갱신해 교사 화면이 즉시 알아채게 합니다.
+      if(!hint.draftOnly) markStudentPushSubstantive(hint.id);
     } else if(hint.type==='students' && hint.ids){
-      hint.ids.forEach(function(id){ CLOUD_PENDING.ids[id] = true; CLOUD_DIRTY_IDS[id] = true; });
+      hint.ids.forEach(function(id){ CLOUD_PENDING.ids[id] = true; CLOUD_DIRTY_IDS[id] = true; markStudentPushSubstantive(id); });
     }
   }
   clearTimeout(CLOUD_PUSH_TIMER);
@@ -2322,6 +2354,14 @@ function flushCloudPush(){
     return;
   }
   var idsToSend = Object.keys(pending.ids);
+  // 이번에 보낼 ids 중 "교사가 실제로 봐야 하는 변화"가 하나라도 섞여
+  // 있는지 확인합니다(markStudentPushSubstantive/CLOUD_SUBSTANTIVE_IDS 정의부
+  // 설명 참고) — 순수 draft 자동저장뿐이라면 studentsRev를 건드리지 않아,
+  // 교사 화면들의 쓸모없는 전체 재다운로드를 유발하지 않습니다. 이번 라운드가
+  // 소비하는 즉시 표시를 지워, 다음 라운드(예: 같은 학생의 다음 자동저장)에
+  // 잘못 이어지지 않게 합니다.
+  var idsToSendAreSubstantive = idsToSend.some(function(id){ return CLOUD_SUBSTANTIVE_IDS[id]; });
+  idsToSend.forEach(function(id){ delete CLOUD_SUBSTANTIVE_IDS[id]; });
   // 학생 기록(students/$id)은 교사와 학생이 거의 동시에(교사가 피드백을
   // 남기는 바로 그 순간 학생이 제출/수정을 하는 식으로) 서로 다른 탭이나
   // 기기에서 건드릴 수 있는 지점입니다. 그래서 학생 기록은 meta/deadlines/
@@ -2342,7 +2382,7 @@ function flushCloudPush(){
   // 서버의 현재 값과 한 번 더 안전하게 합친 뒤에야 patch에 실립니다 — 그
   // 두 함수의 설명 참고(여러 선생님이 거의 동시에 서로 다른 학생을
   // 완전삭제하거나 서로 다른 안내를 보내는 경우를 보호합니다).
-  anyMeta = pending.meta || pending.deadlines || pending.announcements || pending.emailNotify || !!idsToSend.length;
+  anyMeta = pending.meta || pending.deadlines || pending.announcements || pending.emailNotify || idsToSendAreSubstantive;
   var metaPush = !anyMeta ? Promise.resolve(true) : Promise.all([
     pending.meta ? buildSafeMetaForPush() : Promise.resolve(null),
     pending.announcements ? buildSafeAnnouncementsForPush() : Promise.resolve(null)
@@ -2368,8 +2408,10 @@ function flushCloudPush(){
     // — 교사 화면들이 평소엔 가벼운 폴링만 하다가, 이 표식이 바뀐 걸 보고서야
     // 전체 트리를 한 번 더 받아오게 하기 위한 신호입니다. 학생 기록 자체는
     // 이제 각자 따로(위 studentPushes) 전송되므로, 이건 그냥 "뭔가 바뀌었다"는
-    // 가벼운 신호일 뿐입니다.
-    if(idsToSend.length){
+    // 가벼운 신호일 뿐입니다. (2026-12-20: 순수 draft 자동저장만 있었다면
+    // idsToSendAreSubstantive가 false라 여기서 studentsRev를 건드리지
+    // 않습니다 — 바로 위 CLOUD_SUBSTANTIVE_IDS 설명 참고.)
+    if(idsToSendAreSubstantive){
       STATE.studentsRev = nowISO() + '-' + Math.random().toString(36).slice(2,8);
       patch.studentsRev = STATE.studentsRev;
     }
@@ -4739,7 +4781,7 @@ function insertOutlineMarker(stage, marker){
   var outlineDraft = getStageDraft(stage);
   outlineDraft.mainText = newValue;
   outlineDraft.updatedAt = nowISO();
-  saveState();
+  saveState(false, {type:'student', id:VIEW.studentId, draftOnly:true});
   markAutosaved(stage);
 }
 
@@ -4838,14 +4880,14 @@ function bindGlobalHandlers(app){
       var draftSel = getStageDraft(stageSel);
       draftSel.items[idxSel].itemType = el.value;
       draftSel.updatedAt = nowISO();
-      saveState();
+      saveState(false, {type:'student', id:VIEW.studentId, draftOnly:true});
       render();
     } else if(el.matches('[data-main-input]')){
       var stage = el.getAttribute('data-main-input');
       var draftMain = getStageDraft(stage);
       draftMain.mainText = el.value;
       draftMain.updatedAt = nowISO();
-      saveState();
+      saveState(false, {type:'student', id:VIEW.studentId, draftOnly:true});
       markAutosaved(stage);
     } else if(el.matches('[data-item-field]')){
       var stage2 = el.getAttribute('data-stage');
@@ -4854,7 +4896,7 @@ function bindGlobalHandlers(app){
       var draftItemF = getStageDraft(stage2);
       draftItemF.items[idx][field] = el.value;
       draftItemF.updatedAt = nowISO();
-      saveState();
+      saveState(false, {type:'student', id:VIEW.studentId, draftOnly:true});
       markAutosaved(stage2);
     } else if(el.matches('[data-tool-field]')){
       var stageT = el.getAttribute('data-stage');
@@ -4863,7 +4905,7 @@ function bindGlobalHandlers(app){
       var draftToolF = getStageDraft(stageT);
       draftToolF.tools[idxT][fieldT] = el.value;
       draftToolF.updatedAt = nowISO();
-      saveState();
+      saveState(false, {type:'student', id:VIEW.studentId, draftOnly:true});
       markAutosaved(stageT);
     } else if(el.matches('[data-bind="roster"]')){
       DRAFTS.roster = el.value;
@@ -4994,7 +5036,7 @@ function handleItemFiles(inputEl, stage, idx){
     draft.items[idx].files = draft.items[idx].files.concat(results);
     draft.updatedAt = nowISO();
     inputEl.value = '';
-    saveState(true).then(render);
+    saveState(true, {type:'student', id:studentId, draftOnly:true}).then(render);
     // 파일 내용(dataUrl)은 이 기기의 로컬 저장소에는 그대로 두고(바로
     // 보여줘야 하니까), 평소 동기화되는 학생 데이터에는 안 실리도록 별도의
     // 파일 보관소 경로로만 올립니다 — forEachFileInStudent/studentForCloud
@@ -5070,7 +5112,7 @@ function handleAction(action, el){
       var draftAdd = getStageDraft(stage);
       draftAdd.items.push({title:'',description:'',files:[],itemType:''});
       draftAdd.updatedAt = nowISO();
-      saveState(); render(); break;
+      saveState(false, {type:'student', id:VIEW.studentId, draftOnly:true}); render(); break;
     }
     case 'remove-item': {
       var stage2 = el.getAttribute('data-stage'), idx = parseInt(el.getAttribute('data-item'),10);
@@ -5078,21 +5120,21 @@ function handleAction(action, el){
       draft.items.splice(idx,1);
       if(!draft.items.length) draft.items.push({title:'',description:'',files:[],itemType:''});
       draft.updatedAt = nowISO();
-      saveState(); render(); break;
+      saveState(false, {type:'student', id:VIEW.studentId, draftOnly:true}); render(); break;
     }
     case 'remove-draft-file': {
       var stage3 = el.getAttribute('data-stage'), idx2 = parseInt(el.getAttribute('data-item'),10), fi = parseInt(el.getAttribute('data-file'),10);
       var draftRmFile = getStageDraft(stage3);
       draftRmFile.items[idx2].files.splice(fi,1);
       draftRmFile.updatedAt = nowISO();
-      saveState(); render(); break;
+      saveState(false, {type:'student', id:VIEW.studentId, draftOnly:true}); render(); break;
     }
     case 'add-tool': {
       var stageT = el.getAttribute('data-stage');
       var draftAddTool = getStageDraft(stageT);
       draftAddTool.tools.push({name:'',reference:''});
       draftAddTool.updatedAt = nowISO();
-      saveState(); render(); break;
+      saveState(false, {type:'student', id:VIEW.studentId, draftOnly:true}); render(); break;
     }
     case 'remove-tool': {
       var stageT2 = el.getAttribute('data-stage'), tIdx = parseInt(el.getAttribute('data-tool'),10);
@@ -5100,7 +5142,7 @@ function handleAction(action, el){
       draftT.tools.splice(tIdx,1);
       if(!draftT.tools.length) draftT.tools.push({name:'',reference:''});
       draftT.updatedAt = nowISO();
-      saveState(); render(); break;
+      saveState(false, {type:'student', id:VIEW.studentId, draftOnly:true}); render(); break;
     }
     case 'reset-student-password': doResetStudentPassword(el.getAttribute('data-id')); break;
     case 'reset-all-passwords': doResetAllPasswords(); break;
@@ -5722,7 +5764,7 @@ function doStartEditSubmission(stage, entryId){
   draft.tools = (entry.tools && entry.tools.length) ? JSON.parse(JSON.stringify(entry.tools)) : [{name:'',reference:''}];
   draft.editingEntryId = entryId;
   draft.updatedAt = nowISO();
-  saveState();
+  saveState(false, {type:'student', id:VIEW.studentId, draftOnly:true});
   render();
   setTimeout(function(){
     var form = document.querySelector('form[data-form="stage-submit"][data-stage="'+stage+'"]');
@@ -5732,7 +5774,7 @@ function doStartEditSubmission(stage, entryId){
 
 function doCancelEditSubmission(stage){
   resetStageDraft(stage);
-  saveState();
+  saveState(false, {type:'student', id:VIEW.studentId, draftOnly:true});
   render();
 }
 
