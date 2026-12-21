@@ -1110,7 +1110,7 @@ function closeCelebration(){
 // 돌아갑니다. 화면 맨 아래(처음 화면)에 작게 표시되니, "분명히 새 파일을
 // 올렸는데 왜 안 고쳐졌지?" 싶을 때 이 문구를 알려주시면 실제로 새 코드가
 // 적용된 상태인지 바로 확인할 수 있습니다.
-var APP_BUILD_VERSION = '2026-12-21-no-studentsrev-bump-on-draft';
+var APP_BUILD_VERSION = '2026-12-21-cleanup-orphaned-file-blobs';
 
 /* ============================== IndexedDB ============================== */
 var DB_NAME = 'inquiry_tracker_db_v1';
@@ -1574,6 +1574,44 @@ function forEachFileInStudent(student, fn){
   var draft = student.draft || {};
   Object.keys(draft).forEach(function(stage){
     ((draft[stage]||{}).items||[]).forEach(function(item){ (item.files||[]).forEach(fn); });
+  });
+}
+// ★ 2026-12-21 추가 ★ — 파일 보관소(fileBlobs/학급코드/학번/파일ID) 저장공간
+// 정리. 학생이 제출 전 첨부 파일을 지워도(아래 remove-draft-file/remove-item
+// 핸들러) 지금까지는 draft.items[idx].files 목록에서만 빠질 뿐, 실제로
+// 업로드됐던 파일 보관소의 내용(dataUrl)은 전혀 지워지지 않고 영영 남아
+// 있었습니다 — 학생이 사진을 여러 번 바꿔 올리면서 지울 때마다 저장공간이
+// 계속 쌓이기만 하는 "고아 파일" 누수였습니다. 다만 같은 fileId가 그
+// 학생의 다른 곳(제출된 timeline의 과거 기록, 혹은 수정 중인 draft의 다른
+// 항목)에서 여전히 쓰이고 있을 수도 있으므로(예: "✏️ 이 제출 내용
+// 수정하기"로 기존 제출을 draft에 불러온 뒤 그 draft에서 파일을 지우는
+// 경우, 아직 다시 제출 전이라면 원래 timeline 쪽 제출 기록은 그 파일을
+// 그대로 참조하고 있음), 삭제하기 전에 반드시 이 함수로 "이 학생 전체에서
+// 더 이상 아무 데서도 안 쓰이는지"를 확인합니다.
+function isFileIdReferencedInStudent(student, fileId){
+  var found = false;
+  forEachFileInStudent(student, function(f){ if(f && f.fileId===fileId) found = true; });
+  return found;
+}
+function deleteFileBlob(studentId, fileId, attemptsLeft){
+  if(!CLOUD_ENABLED || !fileId) return;
+  if(attemptsLeft === undefined) attemptsLeft = 3;
+  cloudFetchJSON(cloudFileBlobUrl(studentId, fileId), {method:'DELETE'}, 8000).catch(function(){
+    // 실패해도 데이터 유실이 아니라 그저 "지우지 못한 고아 파일이 좀 더
+    // 남아있는" 정도이므로, 몇 차례만 조용히 재시도하고 그래도 안 되면
+    // 포기합니다(다음 번 같은 자리에서 또 지우기 전까지는 재시도 기회가
+    // 없지만, 완전 삭제 못한 파일이 몇 개 남는 것은 안전한 실패입니다).
+    if(attemptsLeft > 1){ setTimeout(function(){ deleteFileBlob(studentId, fileId, attemptsLeft - 1); }, 4000); }
+  });
+}
+// 방금 draft에서 지워진 파일들(removedFiles) 각각에 대해, 이 학생의 나머지
+// 기록(다른 draft 항목·이미 제출된 timeline) 어디에도 같은 fileId가 더 이상
+// 남아있지 않을 때만 실제로 파일 보관소에서 지웁니다.
+function cleanupRemovedDraftFiles(studentId, student, removedFiles){
+  (removedFiles||[]).forEach(function(f){
+    if(!f || !f.fileId) return; // 아직 파일 보관소로 전송되지 않은(fileId 없는) 파일은 애초에 지울 것도 없음
+    if(isFileIdReferencedInStudent(student, f.fileId)) return; // 다른 곳에서 여전히 쓰이는 중이면 보존
+    deleteFileBlob(studentId, f.fileId);
   });
 }
 // 아직 fileId가 없는(예전 버전에서 만들어졌거나, 아직 분리 저장되지 않은)
@@ -2751,7 +2789,21 @@ function startCloudPolling(){
     pullFromCloud(true);
   }, CLOUD_POLL_MS);
   document.addEventListener('visibilitychange', function(){
-    if(!document.hidden) pullFromCloud();
+    // ★ 2026-12-21 수정 ★ — 예전에는 탭/창이 다시 보이게 될 때마다(예:
+    // 학생이 조사 중 다른 탭을 보다가 이 탭으로 돌아올 때마다) 무조건
+    // "무거운"(전체 학급 트리) pull을 했습니다. 그런데 지금 로그인해 있는
+    // 학생 자신의 기록은 바로 위 applyCloudSnapshot의 focusedId 보호 때문에
+    // 이 pull로는 애초에 갱신되지도 않습니다(교사가 보고 있는 학생 패널과
+    // 똑같은 보호 — "지금 화면에 열려 있는 학생은 건드리지 않음") — 즉
+    // 가장 흔한 경우(학생이 자기 화면을 보다가 탭을 전환했다 돌아오는 것)에
+    // 전체 학급(수십~수백 명) 데이터를 통째로 받아와 놓고 정작 자기 화면에는
+    // 하나도 반영하지 못한 채 버리는 셈이었습니다 — 순전히 낭비되는
+    // 다운로드였습니다. 그래서 반복 폴링과 똑같이 가벼운 pull만 하고, 그
+    // 안에서 studentsRev/deletedStudentIds가 실제로 바뀐 걸 봤을 때만(교사
+    // 화면에 한해) 전체 pull로 이어지게 합니다 — 바로 위 CLOUD_POLL_TIMER의
+    // 설명과 동일한 원리입니다. 실제로 뭔가 바뀐 경우에도 늦어도 다음 번
+    // 7초 주기 폴링 안에는 그대로 반영되므로, 체감되는 지연은 거의 없습니다.
+    if(!document.hidden) pullFromCloud(true);
   });
 }
 
@@ -5117,17 +5169,29 @@ function handleAction(action, el){
     case 'remove-item': {
       var stage2 = el.getAttribute('data-stage'), idx = parseInt(el.getAttribute('data-item'),10);
       var draft = getStageDraft(stage2);
+      // ★ 2026-12-21 추가 ★ — 이 항목에 첨부돼 있던 파일들을 먼저 따로
+      // 기억해 둔 뒤(removedItemFiles), 항목을 지우고 나서 "이 학생의
+      // 다른 곳에서도 더 이상 안 쓰이는" 파일만 골라 파일 보관소에서도
+      // 실제로 지웁니다 — cleanupRemovedDraftFiles 정의부 설명 참고.
+      var removedItemFiles = (draft.items[idx] && draft.items[idx].files) || [];
       draft.items.splice(idx,1);
       if(!draft.items.length) draft.items.push({title:'',description:'',files:[],itemType:''});
       draft.updatedAt = nowISO();
-      saveState(false, {type:'student', id:VIEW.studentId, draftOnly:true}); render(); break;
+      saveState(false, {type:'student', id:VIEW.studentId, draftOnly:true}); render();
+      cleanupRemovedDraftFiles(VIEW.studentId, STATE.students[VIEW.studentId], removedItemFiles);
+      break;
     }
     case 'remove-draft-file': {
       var stage3 = el.getAttribute('data-stage'), idx2 = parseInt(el.getAttribute('data-item'),10), fi = parseInt(el.getAttribute('data-file'),10);
       var draftRmFile = getStageDraft(stage3);
+      // ★ 2026-12-21 추가 ★ — 위 remove-item과 같은 이유로, 지워지는 파일
+      // 하나를 기억해 뒀다가 더 이상 안 쓰이면 파일 보관소에서도 지웁니다.
+      var removedSingleFile = draftRmFile.items[idx2].files[fi];
       draftRmFile.items[idx2].files.splice(fi,1);
       draftRmFile.updatedAt = nowISO();
-      saveState(false, {type:'student', id:VIEW.studentId, draftOnly:true}); render(); break;
+      saveState(false, {type:'student', id:VIEW.studentId, draftOnly:true}); render();
+      cleanupRemovedDraftFiles(VIEW.studentId, STATE.students[VIEW.studentId], [removedSingleFile]);
+      break;
     }
     case 'add-tool': {
       var stageT = el.getAttribute('data-stage');
