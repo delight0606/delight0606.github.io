@@ -1110,7 +1110,7 @@ function closeCelebration(){
 // 돌아갑니다. 화면 맨 아래(처음 화면)에 작게 표시되니, "분명히 새 파일을
 // 올렸는데 왜 안 고쳐졌지?" 싶을 때 이 문구를 알려주시면 실제로 새 코드가
 // 적용된 상태인지 바로 확인할 수 있습니다.
-var APP_BUILD_VERSION = '2026-12-21-cleanup-orphaned-file-blobs';
+var APP_BUILD_VERSION = '2026-12-21-meta-push-safety-fallback';
 
 /* ============================== IndexedDB ============================== */
 var DB_NAME = 'inquiry_tracker_db_v1';
@@ -1772,7 +1772,27 @@ function markTeacherAccountDirty(name){ if(name) TEACHER_ACCOUNT_DIRTY[name] = t
 function buildSafeMetaForPush(){
   if(!CLOUD_ENABLED) return Promise.resolve(STATE.meta);
   return cloudFetchJSON(CLOUD_BASE + '/meta.json', {method:'GET'}, 5000).then(function(remoteMeta){
-    if(!remoteMeta || typeof remoteMeta !== 'object') return STATE.meta;
+    // ★ 2026-12-21 수정 ★ — 받아오기 자체가 실패한 경우(아래 .catch)와
+    // "받아오기는 성공했는데 서버에 meta가 원래 없는" 경우(이 class가 막
+    // 처음 만들어져 최초로 meta를 push하는 순간 — remoteMeta가 정상적으로
+    // null로 옴)를 반드시 구분해야 합니다. 후자는 전혀 위험하지 않습니다 —
+    // 합칠 서버 값 자체가 없으니 이 기기가 아는 값을 그대로 내보내도 잃을
+    // 게 없고, 이게 바로 모든 새 학급의 첫 meta push가 거치는 정상 경로입니다
+    // (이 경로를 막으면 새 학급 생성 자체가 멈춥니다 — 실제로 한 번 이렇게
+    // 과하게 막았다가 회귀 테스트에서 발견해 바로잡았습니다).
+    if(remoteMeta === null || remoteMeta === undefined) return STATE.meta;
+    // 반면 받아오기는 "성공"했다고 응답했는데 내용물이 object조차 아닌
+    // 경우(문자열/숫자 등 정상적으로는 나올 수 없는 모양)는 뭔가 비정상적인
+    // 상태이니, 그 경우에만 안전하게 이번 push를 건너뜁니다 — null을 돌려줘서
+    // "이번엔 안전하게 합칠 근거가 없다"는 신호를 명확히 알리고,
+    // flushCloudPush 쪽에서 이 신호를 보면 meta는 아예 이번 전송에 싣지 않고
+    // 넘어가도록(dirty 상태를 유지해 다음 기회에 안전하게 재시도) 합니다. 이
+    // 함수가 던지거나(네트워크 오류 등, 아래 .catch) 거부당한 경우도 마찬가지
+    // 취급입니다 — 서버의 진짜 값도 못 받아왔고 로컬 값도 신뢰할 수 없는
+    // 상태에서 teachers/deletedStudentIds 같은 "합집합으로 보호되어야 할"
+    // 목록을 보호 없이 통째로 내보내면 서버의 실제 교사 명단을 지워버릴 수
+    // 있습니다(실제로 이런 모양의 사고로 추정되는 사례가 있었습니다).
+    if(typeof remoteMeta !== 'object') return null;
     var base = JSON.parse(JSON.stringify(remoteMeta));
     META_SCALAR_FIELDS.forEach(function(f){
       if(META_SCALAR_DIRTY[f]) base[f] = STATE.meta[f];
@@ -1795,7 +1815,7 @@ function buildSafeMetaForPush(){
       }
     });
     return base;
-  }).catch(function(){ return STATE.meta; });
+  }).catch(function(){ return null; }); // 받아오기 자체가 실패(네트워크 등)해도 이유는 같습니다 — 위 설명 참고
 }
 /**
  * announcements(교사가 보낸 안내 메시지)도 지금까지 통째로 덮어써졌습니다 —
@@ -1844,6 +1864,15 @@ function scheduleMetaVerify(expectedDeletedIds, expectedTeachers, attemptsLeft){
       if(lost && attemptsLeft > 0){
         logDebugEvent('metaVerifyMismatchRetry', {expectedDeletedIds: expectedDeletedIds, expectedTeachers: expectedTeachers, attemptsLeft: attemptsLeft});
         buildSafeMetaForPush().then(function(freshSafeMeta){
+          // ★ 2026-12-21 추가 ★ — buildSafeMetaForPush가 null을 돌려주면(서버
+          // 값을 못 받아와 안전하게 합칠 근거가 없다는 뜻) STATE.meta를 null로
+          // 덮어쓰거나 그 null을 그대로 push하면 안 됩니다(실제로 meta 전체가
+          // 사라지는 사고로 이어질 수 있는 지점이었습니다). 이번 재확인
+          // 시도는 조용히 건너뛰고, 다음 기회에 다시 시도합니다.
+          if(!freshSafeMeta){
+            logDebugEvent('metaVerifyRetryUnsafe', {expectedDeletedIds: expectedDeletedIds, expectedTeachers: expectedTeachers, attemptsLeft: attemptsLeft});
+            return;
+          }
           STATE.meta = freshSafeMeta;
           return cloudPush({meta: freshSafeMeta}).then(function(ok){
             if(ok) scheduleMetaVerify(freshSafeMeta.deletedStudentIds, freshSafeMeta.teachers, attemptsLeft - 1);
@@ -2425,7 +2454,19 @@ function flushCloudPush(){
     pending.meta ? buildSafeMetaForPush() : Promise.resolve(null),
     pending.announcements ? buildSafeAnnouncementsForPush() : Promise.resolve(null)
   ]).then(function(safe){
-    if(pending.meta){
+    // ★ 2026-12-21 추가 ★ — buildSafeMetaForPush가 null을 돌려줬다는 건
+    // "서버의 현재 meta를 못 받아와서, 합집합으로 안전하게 보호할 근거가
+    // 없다"는 뜻입니다. 이럴 때 이 기기가 아는 STATE.meta를 그냥 내보내면
+    // (특히 이 기기의 로컬 값이 하필 비어있는 교사 명단처럼 보이는 상태일
+    // 때) 서버의 실제 교사 명단/삭제 목록을 보호 없이 통째로 덮어쓸 위험이
+    // 있으므로, 이번 전송에서는 meta를 아예 싣지 않고 건너뜁니다 — dirty
+    // 상태(CLOUD_META_DIRTY)는 그대로 유지되어 다음 번 전송 때 다시
+    // 안전하게 시도됩니다. 나중에 "왜 이번엔 meta가 안 올라갔는지" 조사할
+    // 수 있도록 debugLog에도 남깁니다.
+    var metaUnsafe = pending.meta && safe[0] === null;
+    if(metaUnsafe){
+      logDebugEvent('metaPushSkippedUnsafe', {});
+    } else if(pending.meta){
       STATE.meta = safe[0]; patch.meta = STATE.meta;
       // 이번 meta push에서 실제로 "이 기기가 의도적으로 바꿨다"고 표시된
       // 필드가 무엇이었는지(scalarFieldsSentFromLocal), 서버에 최종 반영될
@@ -2458,10 +2499,16 @@ function flushCloudPush(){
       // 쓰기에 가려지지 않았는지 짧게 뒤에 다시 확인합니다 — 위
       // scheduleMetaVerify/scheduleAnnouncementsVerify 설명 참고.
       if(ok){
-        if(pending.meta) scheduleMetaVerify(safe[0].deletedStudentIds, safe[0].teachers);
+        if(pending.meta && !metaUnsafe) scheduleMetaVerify(safe[0].deletedStudentIds, safe[0].teachers);
         if(pending.announcements) scheduleAnnouncementsVerify(safe[1].map(function(a){ return a.id; }));
       }
-      return ok;
+      // meta가 이번에 안전하지 않아 건너뛰었다면(metaUnsafe), 나머지
+      // 필드(deadlines/announcements/emailNotify/studentsRev)가 정상적으로
+      // 전송됐더라도 전체 결과는 "실패"로 보고합니다 — 그래야 호출한 쪽이
+      // CLOUD_META_DIRTY를 지우지 않고 다음 기회에 meta만 다시 안전하게
+      // 시도합니다(META_SCALAR_DIRTY/TEACHER_ACCOUNT_DIRTY도 마찬가지로
+      // 유지됩니다).
+      return ok && !metaUnsafe;
     });
   });
 
@@ -6558,6 +6605,12 @@ function doRestorePartialBackup(file, ids){
     // meta에 새 tombstone을 추가했을 수도 있는데, 그걸 이 복원 작업이 통째로
     // 덮어써 지워버리면 안 되기 때문입니다.
     var metaPushPromise = (CLOUD_ENABLED && hadTombstone) ? buildSafeMetaForPush().then(function(safeMeta){
+      // ★ 2026-12-21 추가 ★ — safeMeta가 null이면(서버 값을 못 받아와 안전하게
+      // 합칠 근거가 없다는 뜻) STATE.meta를 null로 덮어쓰거나 그 null을 그대로
+      // push하면 안 됩니다. 실패로 보고해서 아래 "서버에 반영되지 못했습니다"
+      // 안내가 뜨고, CLOUD_META_DIRTY도 그대로 남아 다음 기회에 다시
+      // 안전하게 시도됩니다.
+      if(!safeMeta) return false;
       STATE.meta = safeMeta;
       return cloudPush({meta: STATE.meta});
     }) : Promise.resolve(true);
