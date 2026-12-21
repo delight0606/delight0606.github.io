@@ -1110,7 +1110,7 @@ function closeCelebration(){
 // 돌아갑니다. 화면 맨 아래(처음 화면)에 작게 표시되니, "분명히 새 파일을
 // 올렸는데 왜 안 고쳐졌지?" 싶을 때 이 문구를 알려주시면 실제로 새 코드가
 // 적용된 상태인지 바로 확인할 수 있습니다.
-var APP_BUILD_VERSION = '2026-12-21-trashed-student-no-auto-revive';
+var APP_BUILD_VERSION = '2026-12-21-restore-backup-logged-and-keeps-debuglog';
 
 /* ============================== IndexedDB ============================== */
 var DB_NAME = 'inquiry_tracker_db_v1';
@@ -1477,8 +1477,17 @@ function cloudPush(patchObj){
 
 function cloudPushFull(fullState){
   if(!CLOUD_ENABLED) return Promise.resolve(false);
+  // ★ 2026-12-21 수정 ★ — 원래는 PUT이었는데, PUT은 그 경로(학급 전체)를
+  // 통째로 fullState 내용으로 "교체"합니다. fullState(= STATE)에는 debugLog가
+  // 애초에 들어있지 않으므로(바로 위 logDebugEvent는 STATE를 거치지 않고
+  // debugLog에 직접 따로 씁니다), 전체 복원(doRestoreBackup)이 PUT을 쓰는
+  // 한 그때마다 서버의 debugLog 전체가 함께 지워지고 있었습니다 — 방금 막
+  // 기록한 restoreFullBackup 로그 자체까지도요. cloudPush()가 이미 쓰고
+  // 있는 것과 똑같이 PATCH로 바꾸면, fullState에 들어있는 키(meta/
+  // deadlines/students/studentsRev/announcements/emailNotify)는 지금까지와
+  // 똑같이 전부 교체되면서도, fullState에 없는 debugLog만은 그대로 남습니다.
   return cloudFetchJSON(cloudUrl(), {
-    method:'PUT', headers:{'Content-Type':'application/json'}, body: JSON.stringify(fullState)
+    method:'PATCH', headers:{'Content-Type':'application/json'}, body: JSON.stringify(fullState)
   }, 10000).then(function(){
     CLOUD_SYNC.lastOkAt = nowISO(); CLOUD_SYNC.lastError = null;
     return true;
@@ -6554,6 +6563,21 @@ function doRestoreBackup(file){
     }
     migrateState(parsed);
     var myName = currentTeacherName();
+    // ★ 2026-12-21 추가 ★ — 전체 복원은 이 앱에서 가장 되돌릴 수 없는
+    // 동작인데도 지금까지 debugLog에 전혀 기록이 남지 않아서, 나중에 "언제,
+    // 누가, 어떤 백업으로" 전체 복원을 눌렀는지 전혀 추적할 수 없었습니다
+    // (실제로 이번 교사 명단·피드백 소실 사고를 조사하면서 바로 이 공백
+    // 때문에 범인을 더 좁히지 못했습니다). STATE를 덮어쓰기 직전에, 백업
+    // 파일 쪽 정보와 "지금 막 덮어써져 사라지는" 쪽 정보를 함께 남겨 둡니다.
+    logDebugEvent('restoreFullBackup', {
+      performedBy: myName,
+      backupMetaUpdatedAt: (parsed.meta && parsed.meta.updatedAt) || null,
+      backupTeachers: (parsed.meta && parsed.meta.teachers) || [],
+      backupStudentCount: Object.keys(parsed.students||{}).length,
+      previousTeachers: (STATE.meta && STATE.meta.teachers) || [],
+      previousStudentCount: Object.keys(STATE.students||{}).length,
+      previousMetaUpdatedAt: (STATE.meta && STATE.meta.updatedAt) || null
+    });
     STATE = parsed;
     if(!STATE.meta.teachers) STATE.meta.teachers = [];
     if(myName && STATE.meta.teachers.indexOf(myName)===-1) STATE.meta.teachers.push(myName);
