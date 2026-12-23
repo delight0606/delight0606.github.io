@@ -1110,7 +1110,7 @@ function closeCelebration(){
 // 돌아갑니다. 화면 맨 아래(처음 화면)에 작게 표시되니, "분명히 새 파일을
 // 올렸는데 왜 안 고쳐졌지?" 싶을 때 이 문구를 알려주시면 실제로 새 코드가
 // 적용된 상태인지 바로 확인할 수 있습니다.
-var APP_BUILD_VERSION = '2026-12-22-final-stage-editable';
+var APP_BUILD_VERSION = '2026-12-23-class-wipe-race-fixed';
 
 /* ============================== IndexedDB ============================== */
 var DB_NAME = 'inquiry_tracker_db_v1';
@@ -5605,15 +5605,65 @@ function handleForm(kind, form){
     var schoolName = (fd.get('schoolName')||'').toString().trim();
     var subjectName = (fd.get('subjectName')||'').toString().trim() || '개별 탐구 활동';
     var className = (fd.get('className')||'').toString().trim();
-    var isFirstTime = !(STATE.meta.teachers && STATE.meta.teachers.length);
-    // "학급 정보 수정"(edit-subject)으로 들어온 경우는 이미 설정된 학급을
-    // 고치는 중이라, 이 기기에 캐시된 교사 명단 등이 오래됐을 수 있습니다.
-    // 여기서 저장하면 STATE.meta 전체가 그대로 클라우드에 실려 나가므로
-    // (teacher-auth와 같은 이유), 먼저 최신 상태를 받아온 뒤에 입력한
-    // 필드만 바꿔서 저장합니다. 최초 설정(isFirstTime)일 때는 클라우드가
-    // 어차피 비어 있을 상황이라 pull이 의미가 없어 건너뜁니다.
-    var prep = isFirstTime ? Promise.resolve() : pullFromCloudWithRetry();
-    prep.then(function(){
+    var assumedFirstTime = !(STATE.meta.teachers && STATE.meta.teachers.length);
+    // ★ 2026-12-23 수정 ★ — 예전에는 "이 기기가 보기에 교사 명단이 비어
+    // 있으면(assumedFirstTime) 클라우드도 어차피 비어 있을 테니 확인이
+    // 의미 없다"며 아예 확인 없이 바로 저장했습니다. 그런데 바로 이
+    // 가정이 실제 사고의 직접 원인이었습니다: 한 번도 열어본 적 없는
+    // 기기에서, 직전 "선생님으로 시작" 화면의 받아오기가 하필 네트워크
+    // 문제로 실패하면, 이 기기는 "교사 명단이 비어 있다"고 착각한 채로 이
+    // 설정 화면까지 와버립니다 — 실제로는 다른 선생님들이 이미 다 등록해
+    // 둔, 멀쩡히 돌아가던 학급이었는데도요. 거기서 또 확인 없이 바로
+    // 저장해버리면, 그 착각이 그대로 클라우드에 영구히 기록되어 기존
+    // 학급 전체(교사 명단·학교 정보 등)를 덮어씁니다 — 실제로 2026-12-23
+    // 새벽에 이 경로로 일어난 사고입니다(교사 명단이 7명에서 2명으로,
+    // 학교명·지역·학급명이 전부 빈 칸으로 바뀌었던 그 사고).
+    //
+    // 그래서 "비어 보일 때(assumedFirstTime)"는 저장 직전에 반드시
+    // 클라우드의 실제 meta를 한 번 더 직접 확인합니다. 여기서
+    // pullFromCloudWithRetry를 그대로 쓰지 않는 이유가 있습니다 —
+    // applyCloudSnapshot은 지금 이 화면(VIEW.screen==='teacherSetup')에서
+    // 타이핑 중인 다른 선생님의 내용을 보호하기 위해, 받아온 meta를 일부러
+    // STATE.meta에 반영하지 않고 버립니다(skipMeta). 그러면 받아오기
+    // 자체는 성공해도 "비어 보이는" 판단이 전혀 갱신되지 않아, 이 안전
+    // 확인이 있으나 마나 하게 됩니다. 그래서 STATE를 거치지 않는 별도의
+    // 직접 조회로 확인합니다.
+    var verify = !assumedFirstTime ? Promise.resolve({ok:true, remoteMeta:null}) :
+      cloudFetchJSON(CLOUD_BASE + '/meta.json', {method:'GET'}, 5000)
+        .then(function(remoteMeta){ return {ok:true, remoteMeta: remoteMeta}; })
+        .catch(function(){ return {ok:false, remoteMeta:null}; });
+    verify.then(function(check){
+      if(assumedFirstTime && !check.ok){
+        // 확인 자체가 실패했습니다(네트워크 문제) — 비어 있는지조차 알 수
+        // 없으므로, 안전하게 저장을 포기합니다. 입력한 내용은 날아가지
+        // 않도록 폼은 그대로 두어 다시 시도할 수 있게 합니다.
+        toast('서버 상태를 확인하지 못해 저장하지 못했습니다. 네트워크 연결을 확인하고 다시 시도해주세요.');
+        return;
+      }
+      var remoteHasTeachers = !!(check.remoteMeta && check.remoteMeta.teachers && check.remoteMeta.teachers.length);
+      if(assumedFirstTime && remoteHasTeachers){
+        // 다시 확인해보니 실제로는 이미 설정되어 있던 학급이었습니다 —
+        // 지금 입력한 내용은 전혀 반영하지 않고 저장을 포기한 뒤, 방금
+        // 직접 받아온 최신 정보를 그대로 반영하고 평소 로그인 화면으로
+        // 돌려보냅니다.
+        STATE.meta = check.remoteMeta;
+        if(!STATE.meta.teachers) STATE.meta.teachers = [];
+        dbSet('state', STATE);
+        VIEW.screen = 'teacherAuth';
+        render();
+        toast('이미 설정되어 있는 학급입니다. 최신 정보를 다시 불러왔어요 — 이름과 비밀번호로 로그인해 주세요.');
+        return;
+      }
+      var isFirstTime = assumedFirstTime;
+      // "학급 정보 수정"(edit-subject)으로 들어온 경우는 이미 설정된
+      // 학급을 고치는 중이라, 이 기기에 캐시된 교사 명단 등이 오래됐을 수
+      // 있습니다. 여기서 저장하면 STATE.meta 전체가 그대로 클라우드로
+      // 실려 나가므로(teacher-auth와 같은 이유), 먼저 최신 상태를 받아온
+      // 뒤에 입력한 필드만 바꿔서 저장합니다. 최초 설정(isFirstTime)일
+      // 때는 바로 위에서 이미 "진짜로 비어 있다"는 것을 확인했으므로 이
+      // pull은 다시 하지 않습니다.
+      var prep = isFirstTime ? Promise.resolve() : pullFromCloudWithRetry();
+      prep.then(function(){
       // 방금 이 화면에서 실제로 입력/제출한 필드만 "의도적으로 바꿨다"고
       // 표시합니다 — buildSafeMetaForPush가 이 표시 없는 필드는 서버의
       // 현재 값을 그대로 지키도록(이 기기의 오래된 캐시로 덮어쓰지 않도록)
@@ -5649,6 +5699,7 @@ function handleForm(kind, form){
       } else {
         finishSetup();
       }
+      });
     });
   } else if(kind==='deadlines'){
     STAGE_ORDER.forEach(function(st){
@@ -6855,7 +6906,27 @@ function init(){
     // close to nothing. This was the root cause of students' signups
     // "failing" or silently disappearing later.
     if(CLOUD_ENABLED && pullResult.ok && !cloud){
-      scheduleCloudPush({type:'full'});
+      // ★ 2026-12-23 추가 ★ — 바로 위 CRITICAL 보호는 "pull 자체가 실패한"
+      // 경우만 막아줍니다. 그런데 2026-12-23 새벽 실제 사고는 그와 다른
+      // 경우였습니다: pull은 (ok:true로) 성공했는데 하필 바로 그 순간
+      // 클라우드가 정말 비어 "보였던" 경우 — 이미 몇 주째 멀쩡히 돌아가던
+      // 학급인데도, 다른 기기가 비슷한 이유로 거의 동시에 클라우드를
+      // 비워버린 직후라서 이 기기의 pull이 그 빈 상태를 "성공적으로" 읽어
+      // 버린 것으로 추정됩니다. 이미 한참 운영 중이던 학급이 우연히 딱 이
+      // 순간에 완전히 비어 보일 확률은 극히 낮으므로, 바로 올리지 않고
+      // 몇 초 뒤 한 번 더 확인해서 그래도 여전히 비어 있을 때만 "진짜 새
+      // 학급"으로 간주해 전체를 올립니다. 그 사이(다른 기기가 먼저 올려둔
+      // 진짜 데이터가 막 도착했거나, 이 재확인 자체가 실패했다면) 아무것도
+      // 하지 않고 평소 폴링에 맡깁니다 — 드물게 "진짜 새 학급"의 첫 저장이
+      // 몇 초 늦어지는 것이, 이미 존재하던 학급 전체를 덮어쓰는 것보다
+      // 훨씬 낫습니다.
+      setTimeout(function(){
+        cloudPull().then(function(recheck){
+          if(recheck.ok && !recheck.data){
+            scheduleCloudPush({type:'full'});
+          }
+        });
+      }, 4000);
     }
   }).catch(function(){
     STATE = defaultState();
