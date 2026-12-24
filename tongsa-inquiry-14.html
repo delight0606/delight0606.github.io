@@ -6701,7 +6701,48 @@ function doRestorePartialBackup(file, ids){
     );
     if(!confirmRestore) return;
     logDebugEvent('partialRestoreBackup', {studentIds: found, notFound: notFound});
-    found.forEach(function(id){ STATE.students[id] = parsed.students[id]; CLOUD_DIRTY_IDS[id] = true; });
+    // ★ 2026-12-24 수정 ★ — 예전에는 이 줄이 STATE.students[id] = parsed.students[id]로
+    // 학생 레코드를 "통째로" 백업 시점 값으로 바꿔치기했습니다. 그런데 안내
+    // 문구는 "백업 이후 추가된 내용(새 제출·피드백 등)은 지워지지 않는다"고
+    // 약속하고 있었고, 실제로 timeline(피드백도 timeline의 한 항목입니다 —
+    // feedbackCountBadge/entry.type==='feedback' 참고)에 백업 시점 이후 쌓인
+    // 교사 피드백이 그대로 덮어써져 사라지는 사고로 이어졌습니다(평소 기기
+    // 간 동기화 때는 pushStudentRecordSafely가 mergeTimelines 등으로 이런
+    // 유실을 막아주는데, 이 복원 경로만 그 보호를 거치지 않고 있었습니다).
+    // 그래서 여기서도 백업 파일을 "조금 오래된 또 다른 기기"처럼 취급해서
+    // 똑같은 merge 함수들로 합칩니다 — 백업에만 있는 내용(지워졌던 학생 기록
+    // 등)은 되살아나고, 백업 이후 이 기기에 이미 쌓인 내용(피드백 등)은
+    // 그대로 보존됩니다.
+    found.forEach(function(id){
+      var backupStudent = parsed.students[id];
+      var localStudent = STATE.students[id];
+      if(!localStudent){
+        // 이 기기 로컬에는 이미 기록이 전혀 없는 경우(완전삭제 후 로컬에서도
+        // 지워진 경우 등) — 합칠 대상이 없으니 백업 내용을 그대로 씁니다.
+        STATE.students[id] = backupStudent;
+      } else {
+        var merged = JSON.parse(JSON.stringify(localStudent));
+        merged.timeline = mergeTimelines(localStudent.timeline, backupStudent.timeline);
+        if(backupStudent.stageStatus || localStudent.stageStatus){
+          var mergedStatus = {};
+          ['stage1','research','final'].forEach(function(stage){
+            var localS = (localStudent.stageStatus && localStudent.stageStatus[stage]) || 'locked';
+            var backupS = (backupStudent.stageStatus && backupStudent.stageStatus[stage]) || 'locked';
+            mergedStatus[stage] = (stageRank(backupS) > stageRank(localS)) ? backupS : localS;
+          });
+          merged.stageStatus = mergedStatus;
+        }
+        merged.draft = mergeStageDrafts(localStudent.draft, backupStudent.draft);
+        if(!localStudent.passwordHash && backupStudent.passwordHash){
+          merged.passwordHash = backupStudent.passwordHash;
+          merged.passwordSalt = backupStudent.passwordSalt;
+          merged.passwordUpdatedAt = backupStudent.passwordUpdatedAt;
+        }
+        merged = mergeStudentPreservingLocalFiles(localStudent, merged) || merged;
+        STATE.students[id] = merged;
+      }
+      CLOUD_DIRTY_IDS[id] = true;
+    });
     var hadTombstone = STATE.meta.deletedStudentIds && found.some(function(id){ return STATE.meta.deletedStudentIds.indexOf(id)!==-1; });
     if(STATE.meta.deletedStudentIds){
       STATE.meta.deletedStudentIds = STATE.meta.deletedStudentIds.filter(function(id){ return found.indexOf(id)===-1; });
