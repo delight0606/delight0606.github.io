@@ -2929,6 +2929,33 @@ function updatePendingSyncBannerDom(){
   el.style.display = hasUnconfirmedCloudChanges() ? '' : 'none';
 }
 
+/**
+ * ★ 2026-12-24 추가 ★ — 휴지통으로 옮겨진 학생은 TRASH_RETENTION_DAYS일이
+ * 지나면 교사 확인 없이 조용히(purgeExpiredTrash, silent) 영구 삭제되는데,
+ * 지금까지는 이걸 미리 알려주는 화면이 전혀 없었습니다. 그래서 아무도
+ * 휴지통 카드를 들여다보지 않은 채 보관기간이 지나면 "어느 날 갑자기 학생
+ * 기록이 사라졌다"는 사고로 이어졌습니다(실제 사고: 12/22~12/23). 교사로
+ * 로그인해 있는 동안에는 화면이 바뀌어도(pendingSyncBannerHtml과 같은
+ * 자리에) 이 안내 띠가 계속 보이도록 해서, 평소 대시보드를 잘 안 보는
+ * 교사도 놓치지 않게 합니다. 눌러도 되돌릴 수 없는 동작은 전혀 없고,
+ * 그냥 대시보드(휴지통 카드가 있는 곳)로 이동만 시킵니다.
+ */
+function trashExpiryBannerHtml(){
+  if(!(VIEW.role==='teacher' && VIEW.teacherAuthed)) return '';
+  var ids = trashedStudentIds();
+  if(!ids.length) return '';
+  var soonestDaysLeft = null;
+  ids.forEach(function(id){
+    var left = TRASH_RETENTION_DAYS - daysSince(STATE.students[id].deletedAt);
+    if(soonestDaysLeft===null || left < soonestDaysLeft) soonestDaysLeft = left;
+  });
+  var soonestLabel = soonestDaysLeft<=0 ? '오늘 중' : (Math.ceil(soonestDaysLeft)+'일 뒤');
+  return '<div class="notice warn no-print" style="position:sticky;top:0;z-index:49;text-align:center;border-radius:0;margin:0 0 12px;">' +
+    '🗑 휴지통에 학생 '+ids.length+'명이 보관되어 있어요. 가장 이른 학생은 '+soonestLabel+' 자동으로 영구 삭제되며, 그 뒤에는 복원할 수 없어요. ' +
+    '<button type="button" class="small ghost" data-action="back-to-dashboard" style="margin-left:6px;">지금 휴지통 확인하기</button>' +
+  '</div>';
+}
+
 function defaultState(){
   var t = nowISO();
   return {
@@ -3019,7 +3046,12 @@ function newStudent(studentId,name){
  * 실행됩니다(purgeExpiredTrash 참고) — 정확히 그 날짜·시각에 삭제되는 건
  * 아니고, 그 이후 교사가 처음 접속하는 시점에 삭제됩니다.
  */
-var TRASH_RETENTION_DAYS = 7;
+// ★ 2026-12-24 변경 ★ — 7일은 종업식/방학 등으로 교사가 며칠씩 접속을 못 하는
+// 사이에 복원 기회를 놓치고 조용히(silent) 영구 삭제되는 사고로 이어지기
+// 쉬워서(실제 사고: 12/22~12/23 사이 학생 다수가 확인 없이 자동 영구삭제됨),
+// 여유를 더 두기 위해 30일로 늘렸습니다. 아래 trashExpiryBannerHtml()의
+// 사전 경고 배너와 함께 적용합니다.
+var TRASH_RETENTION_DAYS = 30;
 function daysSince(iso){
   if(!iso) return 0;
   var ms = Date.now() - new Date(iso).getTime();
@@ -3375,7 +3407,7 @@ function markAutosaved(stage){
 /* ============================== 렌더 루트 ============================== */
 function render(){
   var app = document.getElementById('app');
-  app.innerHTML = pendingSyncBannerHtml() + renderScreen();
+  app.innerHTML = pendingSyncBannerHtml() + trashExpiryBannerHtml() + renderScreen();
   bindGlobalHandlers(app);
   // 학생 명단 화면을 다시 그릴 때마다(예: 7초마다 도는 배경 폴링이 새
   // 데이터를 반영하며 render()를 호출하는 경우) 표는 매번 전체 행이 보이는
@@ -6256,6 +6288,12 @@ function doDeleteStudent(studentId){
   student.deletedBy = currentTeacherName();
   if(VIEW.studentId === studentId) VIEW.studentId = null;
   VIEW.screen = 'teacherDashboard';
+  // ★ 2026-12-24 추가 ★ — 지금까지는 "완전 삭제"(hardDeleteStudent, 보관기간
+  // 경과로 인한 자동 삭제 포함)만 debugLog에 남고, 정작 그 시작점인 "휴지통
+  // 이동"은 전혀 기록되지 않았습니다. 그래서 나중에 학생이 사라진 걸 발견해도
+  // 누가 언제 휴지통으로 옮겼는지 추적할 방법이 없었습니다(이번 사고 조사 때도
+  // 바로 이 지점이 비어 있었습니다) — 이제부터는 여기도 남깁니다.
+  logDebugEvent('trashStudent', {studentId: studentId, performedBy: student.deletedBy});
   sendDeleteNotificationEmail(studentId, student.name, '휴지통으로 이동', {performedBy: student.deletedBy});
   saveState(true, {type:'student', id: studentId}).then(function(){
     render();
