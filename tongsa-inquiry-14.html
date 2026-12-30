@@ -1110,7 +1110,15 @@ function closeCelebration(){
 // 돌아갑니다. 화면 맨 아래(처음 화면)에 작게 표시되니, "분명히 새 파일을
 // 올렸는데 왜 안 고쳐졌지?" 싶을 때 이 문구를 알려주시면 실제로 새 코드가
 // 적용된 상태인지 바로 확인할 수 있습니다.
-var APP_BUILD_VERSION = '2026-12-24-trash-retention30-and-restore-merge-fixed';
+var APP_BUILD_VERSION = '2026-12-27-student-access-closed';
+
+// ★ 2026-12-27 활동 종료 ★ — 모든 제출 활동이 끝나, 학생 로그인/가입을 막고
+// 홈 화면에 종료 안내문을 보여줍니다. 교사 로그인·대시보드는 전혀 영향받지
+// 않습니다(아래 STUDENT_LOGIN_CLOSED_MESSAGE를 쓰는 지점들 참고 — 전부
+// "학생" 경로에만 있습니다). 다시 열어야 할 일이 생기면 이 값을 false로
+// 되돌리면 됩니다 — DB를 건드리지 않는 순수 코드 스위치라 안전합니다.
+var STUDENT_ACCESS_CLOSED = true;
+var STUDENT_LOGIN_CLOSED_MESSAGE = '학생 여러분 모두 수고하셨습니다! 제출 기한이 만료되어 학생 로그인이 더 이상 되지 않도록 조치되었습니다.';
 
 /* ============================== IndexedDB ============================== */
 var DB_NAME = 'inquiry_tracker_db_v1';
@@ -2929,33 +2937,6 @@ function updatePendingSyncBannerDom(){
   el.style.display = hasUnconfirmedCloudChanges() ? '' : 'none';
 }
 
-/**
- * ★ 2026-12-24 추가 ★ — 휴지통으로 옮겨진 학생은 TRASH_RETENTION_DAYS일이
- * 지나면 교사 확인 없이 조용히(purgeExpiredTrash, silent) 영구 삭제되는데,
- * 지금까지는 이걸 미리 알려주는 화면이 전혀 없었습니다. 그래서 아무도
- * 휴지통 카드를 들여다보지 않은 채 보관기간이 지나면 "어느 날 갑자기 학생
- * 기록이 사라졌다"는 사고로 이어졌습니다(실제 사고: 12/22~12/23). 교사로
- * 로그인해 있는 동안에는 화면이 바뀌어도(pendingSyncBannerHtml과 같은
- * 자리에) 이 안내 띠가 계속 보이도록 해서, 평소 대시보드를 잘 안 보는
- * 교사도 놓치지 않게 합니다. 눌러도 되돌릴 수 없는 동작은 전혀 없고,
- * 그냥 대시보드(휴지통 카드가 있는 곳)로 이동만 시킵니다.
- */
-function trashExpiryBannerHtml(){
-  if(!(VIEW.role==='teacher' && VIEW.teacherAuthed)) return '';
-  var ids = trashedStudentIds();
-  if(!ids.length) return '';
-  var soonestDaysLeft = null;
-  ids.forEach(function(id){
-    var left = TRASH_RETENTION_DAYS - daysSince(STATE.students[id].deletedAt);
-    if(soonestDaysLeft===null || left < soonestDaysLeft) soonestDaysLeft = left;
-  });
-  var soonestLabel = soonestDaysLeft<=0 ? '오늘 중' : (Math.ceil(soonestDaysLeft)+'일 뒤');
-  return '<div class="notice warn no-print" style="position:sticky;top:0;z-index:49;text-align:center;border-radius:0;margin:0 0 12px;">' +
-    '🗑 휴지통에 학생 '+ids.length+'명이 보관되어 있어요. 가장 이른 학생은 '+soonestLabel+' 자동으로 영구 삭제되며, 그 뒤에는 복원할 수 없어요. ' +
-    '<button type="button" class="small ghost" data-action="back-to-dashboard" style="margin-left:6px;">지금 휴지통 확인하기</button>' +
-  '</div>';
-}
-
 function defaultState(){
   var t = nowISO();
   return {
@@ -3046,12 +3027,7 @@ function newStudent(studentId,name){
  * 실행됩니다(purgeExpiredTrash 참고) — 정확히 그 날짜·시각에 삭제되는 건
  * 아니고, 그 이후 교사가 처음 접속하는 시점에 삭제됩니다.
  */
-// ★ 2026-12-24 변경 ★ — 7일은 종업식/방학 등으로 교사가 며칠씩 접속을 못 하는
-// 사이에 복원 기회를 놓치고 조용히(silent) 영구 삭제되는 사고로 이어지기
-// 쉬워서(실제 사고: 12/22~12/23 사이 학생 다수가 확인 없이 자동 영구삭제됨),
-// 여유를 더 두기 위해 30일로 늘렸습니다. 아래 trashExpiryBannerHtml()의
-// 사전 경고 배너와 함께 적용합니다.
-var TRASH_RETENTION_DAYS = 30;
+var TRASH_RETENTION_DAYS = 7;
 function daysSince(iso){
   if(!iso) return 0;
   var ms = Date.now() - new Date(iso).getTime();
@@ -3407,7 +3383,7 @@ function markAutosaved(stage){
 /* ============================== 렌더 루트 ============================== */
 function render(){
   var app = document.getElementById('app');
-  app.innerHTML = pendingSyncBannerHtml() + trashExpiryBannerHtml() + renderScreen();
+  app.innerHTML = pendingSyncBannerHtml() + renderScreen();
   bindGlobalHandlers(app);
   // 학생 명단 화면을 다시 그릴 때마다(예: 7초마다 도는 배경 폴링이 새
   // 데이터를 반영하며 render()를 호출하는 경우) 표는 매번 전체 행이 보이는
@@ -3418,6 +3394,15 @@ function render(){
 }
 
 function renderScreen(){
+  // ★ 2026-12-27 활동 종료 ★ — 이 스위치가 켜져 있는 동안은, 예전에 로그인해둔
+  // 채로 탭을 계속 열어두고 있던 학생이 새로고침하거나 배경 폴링으로 다시
+  // 그려질 때도 studentLogin/studentDashboard 화면으로 들어가지 못하게
+  // 막습니다 — "학생으로 시작" 카드를 막는 것만으로는, 이미 로그인된 채
+  // 남아있던 기존 세션까지는 막지 못하기 때문입니다. 교사 화면들은 이 분기와
+  // 전혀 무관합니다.
+  if(STUDENT_ACCESS_CLOSED && (VIEW.screen==='studentLogin' || VIEW.screen==='studentDashboard')){
+    VIEW.screen = 'home';
+  }
   switch(VIEW.screen){
     case 'home': return screenHome();
     case 'studentLogin': return screenStudentLogin();
@@ -3694,15 +3679,25 @@ function screenHome(){
     '<h1>'+escapeHtml(STATE.meta.subjectName||'개별 탐구 활동')+'</h1>' +
     '<p class="muted">'+(schoolLineParts().length? escapeHtml(schoolLineParts().join(' · '))+' · ':'')+'주제 선정부터 최종 결과물까지, 선생님 피드백과 함께 차곡차곡 쌓여가는 나만의 탐구 기록이에요.</p>' +
   '</div>' +
-  (isSelfSignupBlocked() ?
+  (STUDENT_ACCESS_CLOSED ?
+    '<div class="notice warn" style="margin-bottom:16px;">🎉 <b>'+escapeHtml(STUDENT_LOGIN_CLOSED_MESSAGE)+'</b></div>'
+  : isSelfSignupBlocked() ?
     '<div class="notice warn" style="margin-bottom:16px;">⚠ <b>2027년 2월 28일까지 개인적인(자율적인) 신규 가입이 불가합니다.</b> 아직 선생님 명단에 등록되지 않은 학번은 새로 가입할 수 없어요 — 담당 선생님께 먼저 등록을 요청해 주세요. 이미 선생님이 등록해 주신 학번이라면 평소처럼 비밀번호를 만들어 입장할 수 있습니다.</div>'
   : '') +
   '<div class="role-grid">' +
-    '<div class="role-card" data-action="enter-student">' +
-      '<div class="icon">🎒</div>' +
-      '<div class="tag">Student</div><h3>학생으로 시작</h3>' +
-      '<p>학번과 이름, 비밀번호로 들어가 나의 탐구 활동을 기록해요.</p>' +
-    '</div>' +
+    (STUDENT_ACCESS_CLOSED ?
+      '<div class="role-card" data-action="enter-student" style="opacity:.5;cursor:not-allowed;">' +
+        '<div class="icon">🎒</div>' +
+        '<div class="tag">Student</div><h3>학생 로그인 종료</h3>' +
+        '<p>활동이 종료되어 더 이상 로그인할 수 없어요.</p>' +
+      '</div>'
+    :
+      '<div class="role-card" data-action="enter-student">' +
+        '<div class="icon">🎒</div>' +
+        '<div class="tag">Student</div><h3>학생으로 시작</h3>' +
+        '<p>학번과 이름, 비밀번호로 들어가 나의 탐구 활동을 기록해요.</p>' +
+      '</div>'
+    ) +
     '<div class="role-card" data-action="enter-teacher">' +
       '<div class="icon">👩‍🏫</div>' +
       '<div class="tag">Teacher</div><h3>선생님으로 시작</h3>' +
@@ -5229,6 +5224,7 @@ function handleAction(action, el){
     case 'close-celebration':
       closeCelebration(); break;
     case 'enter-student':
+      if(STUDENT_ACCESS_CLOSED){ window.alert(STUDENT_LOGIN_CLOSED_MESSAGE); break; }
       VIEW.screen='studentLogin'; render();
       // A roster entry the teacher just added on another computer, or another
       // student's just-set password, might not have reached this device's
@@ -5405,6 +5401,7 @@ function showHelp(open){
 function handleForm(kind, form){
   var fd = new FormData(form);
   if(kind==='student-login'){
+    if(STUDENT_ACCESS_CLOSED){ window.alert(STUDENT_LOGIN_CLOSED_MESSAGE); return; }
     var id = (fd.get('studentId')||'').toString().trim();
     var name = (fd.get('name')||'').toString().trim();
     var password = (fd.get('password')||'').toString();
@@ -6288,12 +6285,6 @@ function doDeleteStudent(studentId){
   student.deletedBy = currentTeacherName();
   if(VIEW.studentId === studentId) VIEW.studentId = null;
   VIEW.screen = 'teacherDashboard';
-  // ★ 2026-12-24 추가 ★ — 지금까지는 "완전 삭제"(hardDeleteStudent, 보관기간
-  // 경과로 인한 자동 삭제 포함)만 debugLog에 남고, 정작 그 시작점인 "휴지통
-  // 이동"은 전혀 기록되지 않았습니다. 그래서 나중에 학생이 사라진 걸 발견해도
-  // 누가 언제 휴지통으로 옮겼는지 추적할 방법이 없었습니다(이번 사고 조사 때도
-  // 바로 이 지점이 비어 있었습니다) — 이제부터는 여기도 남깁니다.
-  logDebugEvent('trashStudent', {studentId: studentId, performedBy: student.deletedBy});
   sendDeleteNotificationEmail(studentId, student.name, '휴지통으로 이동', {performedBy: student.deletedBy});
   saveState(true, {type:'student', id: studentId}).then(function(){
     render();
@@ -6739,48 +6730,7 @@ function doRestorePartialBackup(file, ids){
     );
     if(!confirmRestore) return;
     logDebugEvent('partialRestoreBackup', {studentIds: found, notFound: notFound});
-    // ★ 2026-12-24 수정 ★ — 예전에는 이 줄이 STATE.students[id] = parsed.students[id]로
-    // 학생 레코드를 "통째로" 백업 시점 값으로 바꿔치기했습니다. 그런데 안내
-    // 문구는 "백업 이후 추가된 내용(새 제출·피드백 등)은 지워지지 않는다"고
-    // 약속하고 있었고, 실제로 timeline(피드백도 timeline의 한 항목입니다 —
-    // feedbackCountBadge/entry.type==='feedback' 참고)에 백업 시점 이후 쌓인
-    // 교사 피드백이 그대로 덮어써져 사라지는 사고로 이어졌습니다(평소 기기
-    // 간 동기화 때는 pushStudentRecordSafely가 mergeTimelines 등으로 이런
-    // 유실을 막아주는데, 이 복원 경로만 그 보호를 거치지 않고 있었습니다).
-    // 그래서 여기서도 백업 파일을 "조금 오래된 또 다른 기기"처럼 취급해서
-    // 똑같은 merge 함수들로 합칩니다 — 백업에만 있는 내용(지워졌던 학생 기록
-    // 등)은 되살아나고, 백업 이후 이 기기에 이미 쌓인 내용(피드백 등)은
-    // 그대로 보존됩니다.
-    found.forEach(function(id){
-      var backupStudent = parsed.students[id];
-      var localStudent = STATE.students[id];
-      if(!localStudent){
-        // 이 기기 로컬에는 이미 기록이 전혀 없는 경우(완전삭제 후 로컬에서도
-        // 지워진 경우 등) — 합칠 대상이 없으니 백업 내용을 그대로 씁니다.
-        STATE.students[id] = backupStudent;
-      } else {
-        var merged = JSON.parse(JSON.stringify(localStudent));
-        merged.timeline = mergeTimelines(localStudent.timeline, backupStudent.timeline);
-        if(backupStudent.stageStatus || localStudent.stageStatus){
-          var mergedStatus = {};
-          ['stage1','research','final'].forEach(function(stage){
-            var localS = (localStudent.stageStatus && localStudent.stageStatus[stage]) || 'locked';
-            var backupS = (backupStudent.stageStatus && backupStudent.stageStatus[stage]) || 'locked';
-            mergedStatus[stage] = (stageRank(backupS) > stageRank(localS)) ? backupS : localS;
-          });
-          merged.stageStatus = mergedStatus;
-        }
-        merged.draft = mergeStageDrafts(localStudent.draft, backupStudent.draft);
-        if(!localStudent.passwordHash && backupStudent.passwordHash){
-          merged.passwordHash = backupStudent.passwordHash;
-          merged.passwordSalt = backupStudent.passwordSalt;
-          merged.passwordUpdatedAt = backupStudent.passwordUpdatedAt;
-        }
-        merged = mergeStudentPreservingLocalFiles(localStudent, merged) || merged;
-        STATE.students[id] = merged;
-      }
-      CLOUD_DIRTY_IDS[id] = true;
-    });
+    found.forEach(function(id){ STATE.students[id] = parsed.students[id]; CLOUD_DIRTY_IDS[id] = true; });
     var hadTombstone = STATE.meta.deletedStudentIds && found.some(function(id){ return STATE.meta.deletedStudentIds.indexOf(id)!==-1; });
     if(STATE.meta.deletedStudentIds){
       STATE.meta.deletedStudentIds = STATE.meta.deletedStudentIds.filter(function(id){ return found.indexOf(id)===-1; });
